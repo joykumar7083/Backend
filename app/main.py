@@ -1,0 +1,2364 @@
+import asyncio
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import time
+import zipfile
+from datetime import datetime, timedelta, timezone
+
+import jwt
+from fastapi import (Depends, FastAPI, File, Form, Header, HTTPException,
+                     Request, UploadFile, WebSocket, WebSocketDisconnect)
+from fastapi.responses import FileResponse, JSONResponse, Response
+from pydantic import BaseModel
+
+from .config import PLANS, Config
+from .db import DB
+from .docker_mgr import DockerError, make_docker
+from .realtime import EventBus
+from . import supportkori
+
+
+def now():
+    return datetime.now(timezone.utc)
+
+
+def iso(dt):
+    return dt.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+
+
+# ---- password hashing (pbkdf2, no extra dependency) ----
+def hash_pw(pw):
+    salt = secrets.token_bytes(16)
+    dk = hashlib.pbkdf2_hmac("sha256", pw.encode(), salt, 200_000)
+    return f"pbkdf2${salt.hex()}${dk.hex()}"
+
+
+def check_pw(pw, stored):
+    try:
+        _, salt_hex, dk_hex = stored.split("$")
+        dk = hashlib.pbkdf2_hmac("sha256", pw.encode(),
+                                 bytes.fromhex(salt_hex), 200_000)
+        return hmac.compare_digest(dk.hex(), dk_hex)
+    except Exception:
+        return False
+
+
+class AuthIn(BaseModel):
+    name: str = ""
+    email: str
+    password: str
+    referral_code: str = ""
+
+
+class OrderIn(BaseModel):
+    plan_id: str | None = None
+    amount: int | None = None
+    purpose: str = "wallet_topup"
+    coupon_code: str = ""
+    bot_id: str | None = None
+
+
+def create_app(cfg=None, docker=None, sk_transport=None,
+               tg_transport=None, gh_transport=None):
+    cfg = cfg or Config()
+    db = DB(cfg.db_path)
+    docker = docker or make_docker(cfg)
+    app = FastAPI(title="Bot Hosting Backend")
+    app.state.cfg, app.state.db, app.state.docker = cfg, db, docker
+    bus = EventBus()  # in-process; single uvicorn worker only
+    app.state.bus = bus
+    login_attempts = {}  # key -> [timestamps]
+
+    @app.exception_handler(HTTPException)
+    async def http_err(_, exc):
+        return JSONResponse({"message": exc.detail}, status_code=exc.status_code)
+
+    # ---- helpers ----
+    def user_json(u):
+        keys = u.keys()
+        return {"name": u["name"], "email": u["email"],
+                "balance": u["balance_bdt"], "plan_name": u["plan_name"],
+                "plan_id": u["plan_id"],
+                "plan_expires_at": u["plan_expires_at"],
+                "auto_renew": bool(u["auto_renew"]) if "auto_renew" in keys else False,
+                "trial_used": bool(u["trial_used"]) if "trial_used" in keys else False,
+                "referral_code": u["referral_code"] if "referral_code" in keys else None,
+                "pending_plan_id": u["pending_plan_id"] if "pending_plan_id" in keys else None,
+                "telegram_linked": bool(u["telegram_chat_id"]) if "telegram_chat_id" in keys else False}
+
+    def new_referral_code():
+        for _ in range(20):
+            code = "YUTA" + "".join(
+                secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZ23456789")
+                for _ in range(6))
+            if not db.one("SELECT id FROM users WHERE referral_code=?",
+                          (code,)):
+                return code
+        return "YUTA" + secrets.token_hex(4).upper()
+
+    # backfill referral codes for pre-existing users
+    for row in db.q("SELECT id FROM users WHERE referral_code IS NULL"):
+        db.x("UPDATE users SET referral_code=? WHERE id=?",
+             (new_referral_code(), row["id"]))
+
+    def make_token(u, device=""):
+        jti = secrets.token_hex(16)
+        db.x("INSERT INTO sessions(jti,user_id,device,last_seen) "
+             "VALUES(?,?,?,?)", (jti, u["id"], (device or "")[:120],
+                                 iso(now())))
+        return jwt.encode(
+            {"sub": str(u["id"]), "jti": jti,
+             "tv": u["token_version"] or 0,
+             "exp": now() + timedelta(days=cfg.jwt_expire_days)},
+            cfg.jwt_secret, algorithm="HS256")
+
+    def user_from_payload(payload):
+        u = db.one("SELECT * FROM users WHERE id=?", (payload.get("sub"),))
+        if not u:
+            return None
+        if int(payload.get("tv", 0)) != int(u["token_version"] or 0):
+            return None  # password changed since this token was issued
+        jti = payload.get("jti")
+        if jti:
+            sess = db.one("SELECT * FROM sessions WHERE jti=?", (jti,))
+            if not sess or sess["revoked"] or sess["user_id"] != u["id"]:
+                return None
+        elif int(u["token_version"] or 0) > 0:
+            return None  # pre-session token after a password change
+        return u
+
+    def current_user(authorization: str = Header(default="")):
+        if not authorization.startswith("Bearer "):
+            raise HTTPException(401, "Login required")
+        try:
+            payload = jwt.decode(authorization[7:], cfg.jwt_secret,
+                                 algorithms=["HS256"])
+        except jwt.PyJWTError:
+            raise HTTPException(401, "Session expired, login again")
+        u = user_from_payload(payload)
+        if not u:
+            raise HTTPException(401, "Session expired, login again")
+        return u
+
+    def ws_user(ws):
+        """WebSocket auth: Authorization header, or ?token= because
+        Flutter's web_socket_channel cannot always set headers.
+        Token in URL can land in proxy logs - HTTPS/WSS only, and the
+        JWT expires; header is preferred where the client supports it."""
+        token = ws.query_params.get("token", "")
+        auth = ws.headers.get("authorization", "")
+        if auth.startswith("Bearer "):
+            token = auth[7:]
+        if not token:
+            return None
+        try:
+            payload = jwt.decode(token, cfg.jwt_secret,
+                                 algorithms=["HS256"])
+        except jwt.PyJWTError:
+            return None
+        return user_from_payload(payload)
+
+    def env_secrets(bot_id):
+        """Env values (>=8 chars) to strip from logs if a bot prints
+        its own token."""
+        vals = []
+        try:
+            with open(os.path.join(cfg.data_dir, "bots", bot_id, "env")) as f:
+                for line in f:
+                    if "=" in line:
+                        val = line.split("=", 1)[1].strip()
+                        if len(val) >= 8:
+                            vals.append(val)
+        except OSError:
+            pass
+        return vals
+
+    def strip_secrets(text, secrets_list):
+        for val in secrets_list:
+            text = text.replace(val, "***")
+        return text
+
+    def plan_active(u):
+        return bool(u["plan_expires_at"] and
+                    u["plan_expires_at"] > iso(now()))
+
+    def bot_json(b, with_stats=False):
+        plan = PLANS[b["plan_id"]]
+        status = b["status"]
+        ram_used, cpu = 0, 0.0
+        if status == "running":
+            state, code = docker.state(b["container_name"])
+            if state == "exited":
+                status = "crashed" if code else "stopped"
+                db.x("UPDATE bots SET status=? WHERE id=?", (status, b["id"]))
+                bus.publish(b["user_id"],
+                            "bot_crashed" if status == "crashed"
+                            else "bot_status",
+                            {"bot_id": b["id"], "status": status,
+                             "exit_code": code})
+            elif with_stats:
+                ram_used, cpu = docker.stats(b["container_name"])
+        uptime = "-"
+        if status == "running" and b["started_at"]:
+            try:
+                started = datetime.strptime(
+                    b["started_at"], "%Y-%m-%d %H:%M:%S").replace(
+                    tzinfo=timezone.utc)
+                mins = int((now() - started).total_seconds() // 60)
+                uptime = f"{mins // 1440}d {(mins % 1440) // 60}h" \
+                    if mins >= 1440 else f"{mins // 60}h {mins % 60}m"
+            except ValueError:
+                pass
+        return {"id": b["id"], "name": b["name"], "status": status,
+                "plan_name": plan["name"], "ram_mb": plan["ram_mb"],
+                "ram_used_mb": ram_used, "cpu_percent": cpu,
+                "uptime": uptime, "expires_at": b["expires_at"] or "-",
+                "plan_id": b["plan_id"],
+                "restart_schedule": b["restart_schedule"],
+                "auto_restart": bool(b["auto_restart"]),
+                "restart_count": b["restart_count"]}
+
+    def own_bot(bot_id, u):
+        b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        if not b or b["user_id"] != u["id"]:
+            raise HTTPException(404, "Bot not found")
+        return b
+
+    def check_capacity(exclude_bot_id=None):
+        rows = db.q("SELECT id, plan_id FROM bots WHERE status='running'")
+        used = sum(PLANS[r["plan_id"]]["ram_mb"] for r in rows
+                   if r["id"] != exclude_bot_id)
+        return used
+
+    # ---- money ledger (every balance change is recorded) ----
+    def credit(user_id, amount, reason, ref=None):
+        amount = int(amount)
+        db.x("UPDATE users SET balance_bdt=balance_bdt+? WHERE id=?",
+             (amount, user_id))
+        bal = db.one("SELECT balance_bdt FROM users WHERE id=?",
+                     (user_id,))["balance_bdt"]
+        if amount != 0:
+            db.x("INSERT INTO transactions(user_id,amount_bdt,reason,ref,"
+                 "balance_after) VALUES(?,?,?,?,?)",
+                 (user_id, amount, reason, ref, bal))
+        return bal
+
+    def debit_if(user_id, amount, reason, ref=None):
+        """Atomic debit; returns new balance or None if insufficient."""
+        amount = int(amount)
+        if amount <= 0:
+            return db.one("SELECT balance_bdt FROM users WHERE id=?",
+                          (user_id,))["balance_bdt"]
+        cur = db.x("UPDATE users SET balance_bdt=balance_bdt-? WHERE id=? "
+                   "AND balance_bdt>=?", (amount, user_id, amount))
+        if cur.rowcount != 1:
+            return None
+        bal = db.one("SELECT balance_bdt FROM users WHERE id=?",
+                     (user_id,))["balance_bdt"]
+        db.x("INSERT INTO transactions(user_id,amount_bdt,reason,ref,"
+             "balance_after) VALUES(?,?,?,?,?)",
+             (user_id, -amount, reason, ref, bal))
+        return bal
+
+    def parse_dt(s):
+        if not s:
+            return None
+        try:
+            return datetime.strptime(s, "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=timezone.utc)
+        except (ValueError, TypeError):
+            return None
+
+    def extend_expiry(current, days):
+        base = now()
+        cur = parse_dt(current)
+        if cur and cur > base:
+            base = cur
+        return iso(base + timedelta(days=days))
+
+    def remaining_days(u):
+        exp = parse_dt(u["plan_expires_at"])
+        if not exp or exp <= now():
+            return 0
+        secs = (exp - now()).total_seconds()
+        return int(-(-secs // 86400))  # ceil
+
+    # ---- coupons ----
+    def coupon_discount(code, base_amount):
+        if not code:
+            return None, 0
+        c = db.one("SELECT * FROM coupons WHERE code=?",
+                   (code.strip().upper(),))
+        if not c or not c["active"]:
+            raise HTTPException(400, "Invalid coupon code")
+        if c["expires_at"] and c["expires_at"] <= iso(now()):
+            raise HTTPException(400, "Coupon expired")
+        if c["max_uses"] and c["used_count"] >= c["max_uses"]:
+            raise HTTPException(400, "Coupon usage limit reached")
+        if c["kind"] == "percent":
+            disc = int(base_amount) * int(c["value"]) // 100
+        else:
+            disc = int(c["value"])
+        return c, max(0, min(disc, int(base_amount)))
+
+    def record_coupon_use(o):
+        if not o["coupon_code"]:
+            return
+        cur = db.x("INSERT OR IGNORE INTO coupon_uses(coupon_code,user_id,"
+                   "order_id) VALUES(?,?,?)",
+                   (o["coupon_code"], o["user_id"], o["id"]))
+        if cur.rowcount == 1:
+            db.x("UPDATE coupons SET used_count=used_count+1 WHERE code=?",
+                 (o["coupon_code"],))
+
+    # ---- telegram notifications (optional, env token only) ----
+    def telegram_send(chat_id, text):
+        if not cfg.telegram_bot_token or not chat_id:
+            return False
+        try:
+            import httpx as _httpx
+            with _httpx.Client(transport=tg_transport, timeout=10) as cl:
+                r = cl.post(
+                    f"{cfg.telegram_api_base}/bot{cfg.telegram_bot_token}"
+                    "/sendMessage",
+                    json={"chat_id": chat_id, "text": text})
+            return r.status_code == 200
+        except Exception:
+            return False
+
+    def telegram_notify(user_id, text):
+        u = db.one("SELECT telegram_chat_id FROM users WHERE id=?",
+                   (user_id,))
+        if u and u["telegram_chat_id"]:
+            return telegram_send(u["telegram_chat_id"], text)
+        return False
+
+    def telegram_poll_once():
+        """Link flow: user sends '/start CODE' to the bot; we poll
+        getUpdates (no webhook needed). No-op without a bot token."""
+        if not cfg.telegram_bot_token:
+            return {"configured": False, "linked": 0}
+        import httpx as _httpx
+        row = db.one("SELECT value FROM settings WHERE key='tg_offset'")
+        offset = int(row["value"]) if row else 0
+        try:
+            with _httpx.Client(transport=tg_transport, timeout=15) as cl:
+                r = cl.get(
+                    f"{cfg.telegram_api_base}/bot{cfg.telegram_bot_token}"
+                    "/getUpdates",
+                    params={"offset": offset, "timeout": 0})
+                updates = r.json().get("result", [])
+        except Exception:
+            return {"configured": True, "linked": 0}
+        linked = 0
+        for upd in updates:
+            offset = max(offset, int(upd.get("update_id", 0)) + 1)
+            msg = upd.get("message") or {}
+            text = (msg.get("text") or "").strip()
+            chat_id = str((msg.get("chat") or {}).get("id", ""))
+            code = text.replace("/start", "").strip().upper()
+            if not code or not chat_id:
+                continue
+            u = db.one("SELECT * FROM users WHERE telegram_link_code=?",
+                       (code,))
+            if u:
+                db.x("UPDATE users SET telegram_chat_id=?, "
+                     "telegram_link_code=NULL WHERE id=?",
+                     (chat_id, u["id"]))
+                telegram_send(chat_id,
+                              "Bot Hosting notifications linked.")
+                bus.publish(u["id"], "telegram_linked", {"linked": True})
+                linked += 1
+        db.x("INSERT INTO settings(key,value) VALUES('tg_offset',?) "
+             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+             (str(offset),))
+        return {"configured": True, "linked": linked}
+
+    app.state.telegram_poll_once = telegram_poll_once
+
+    # ---- bot files / env / container helpers ----
+    def bot_dir(bot_id):
+        return os.path.join(cfg.data_dir, "bots", bot_id)
+
+    def code_dir(bot_id):
+        return os.path.join(bot_dir(bot_id), "code")
+
+    def safe_code_path(bot_id, rel):
+        rel = (rel or "").replace("\\", "/").strip("/")
+        parts = [p for p in rel.split("/") if p not in ("", ".")]
+        if any(p == ".." for p in parts) or \
+                (parts and parts[0] == ".packages"):
+            raise HTTPException(400, "Unsafe file path")
+        base = os.path.realpath(code_dir(bot_id))
+        dest = os.path.realpath(os.path.join(base, *parts)) if parts else base
+        if dest != base and not dest.startswith(base + os.sep):
+            raise HTTPException(400, "Unsafe file path")
+        return dest, "/".join(parts)
+
+    def read_env(bot_id):
+        out = {}
+        try:
+            with open(os.path.join(bot_dir(bot_id), "env")) as f:
+                for line in f:
+                    line = line.rstrip("\n")
+                    if "=" in line:
+                        k, v = line.split("=", 1)
+                        out[k] = v
+        except OSError:
+            pass
+        return out
+
+    def write_env(bot_id, env_vars):
+        os.makedirs(bot_dir(bot_id), exist_ok=True)
+        env_file = os.path.join(bot_dir(bot_id), "env")
+        with open(env_file, "w") as f:
+            for k, v in env_vars.items():
+                f.write(f"{k}={v}\n")
+        os.chmod(env_file, 0o600)
+        db.x("UPDATE bots SET env_json=? WHERE id=?",
+             (json.dumps({k: "***" for k in env_vars}), bot_id))
+        return env_file
+
+    def recreate_container(b, plan=None):
+        """Recreate container (new limits/env), preserving run state."""
+        plan = plan or PLANS[b["plan_id"]]
+        was_running = b["status"] == "running"
+        docker.remove(b["container_name"])
+        env_file = os.path.join(bot_dir(b["id"]), "env")
+        if not os.path.exists(env_file):
+            write_env(b["id"], read_env(b["id"]))
+        docker.create(b["container_name"],
+                      os.path.abspath(code_dir(b["id"])),
+                      os.path.abspath(env_file), plan)
+        if was_running and b["status"] != "suspended":
+            docker.start(b["container_name"])
+            db.x("UPDATE bots SET status='running', started_at=? WHERE id=?",
+                 (iso(now()), b["id"]))
+        elif b["status"] != "suspended":
+            db.x("UPDATE bots SET status='stopped' WHERE id=?", (b["id"],))
+
+    def referral_commission(o):
+        if o["purpose"] not in ("plan", "renew", "upgrade"):
+            return
+        if not o["amount_bdt"] or o["amount_bdt"] <= 0:
+            return
+        buyer = db.one("SELECT referred_by FROM users WHERE id=?",
+                       (o["user_id"],))
+        if not buyer or not buyer["referred_by"]:
+            return
+        amount = int(o["amount_bdt"]) * cfg.referral_percent // 100
+        if amount <= 0:
+            return
+        cur = db.x("INSERT OR IGNORE INTO referral_earnings(referrer_id,"
+                   "referee_id,order_id,amount_bdt) VALUES(?,?,?,?)",
+                   (buyer["referred_by"], o["user_id"], o["id"], amount))
+        if cur.rowcount == 1:
+            bal = credit(buyer["referred_by"], amount,
+                         "referral_commission", o["id"])
+            bus.publish(buyer["referred_by"], "balance_changed",
+                        {"balance": bal, "reason": "referral_commission"})
+
+    def fulfill_order(o):
+        """Apply a PAID order exactly once (caller claimed it)."""
+        meta = {}
+        try:
+            meta = json.loads(o["meta_json"] or "{}")
+        except Exception:
+            meta = {}
+        record_coupon_use(o)
+        if o["purpose"] == "wallet_topup":
+            credit(o["user_id"], o["amount_bdt"], "wallet_topup", o["id"])
+        elif o["purpose"] in ("plan", "renew") and o["plan_id"] in PLANS:
+            plan = PLANS[o["plan_id"]]
+            user = db.one("SELECT * FROM users WHERE id=?", (o["user_id"],))
+            same = user["plan_id"] == plan["id"]
+            expires = extend_expiry(
+                user["plan_expires_at"] if (same or o["purpose"] == "renew")
+                else None, plan["days"])
+            db.x("UPDATE users SET plan_id=?, plan_name=?, "
+                 "plan_expires_at=?, pending_plan_id=NULL WHERE id=?",
+                 (plan["id"], plan["name"], expires, o["user_id"]))
+            if meta.get("bot_id"):
+                db.x("UPDATE bots SET expires_at=?, plan_id=? WHERE id=? "
+                     "AND user_id=?",
+                     (expires, plan["id"], meta["bot_id"], o["user_id"]))
+            else:
+                db.x("UPDATE bots SET expires_at=? WHERE user_id=? AND "
+                     "plan_id=?", (expires, o["user_id"], plan["id"]))
+        elif o["purpose"] == "upgrade" and o["plan_id"] in PLANS:
+            plan = PLANS[o["plan_id"]]
+            user = db.one("SELECT * FROM users WHERE id=?", (o["user_id"],))
+            expires = user["plan_expires_at"] if plan_active(user) \
+                else iso(now() + timedelta(days=plan["days"]))
+            old_plan = user["plan_id"]
+            db.x("UPDATE users SET plan_id=?, plan_name=?, "
+                 "plan_expires_at=?, pending_plan_id=NULL WHERE id=?",
+                 (plan["id"], plan["name"], expires, o["user_id"]))
+            if meta.get("bot_id"):
+                rows = db.q("SELECT * FROM bots WHERE id=? AND user_id=?",
+                            (meta["bot_id"], o["user_id"]))
+            else:
+                rows = db.q("SELECT * FROM bots WHERE user_id=? AND "
+                            "plan_id=?", (o["user_id"], old_plan))
+            for b in rows:
+                db.x("UPDATE bots SET plan_id=?, expires_at=? WHERE id=?",
+                     (plan["id"], expires, b["id"]))
+                try:
+                    recreate_container(
+                        db.one("SELECT * FROM bots WHERE id=?", (b["id"],)),
+                        plan)
+                except Exception:
+                    pass  # limits apply on next recreate; plan is saved
+        referral_commission(o)
+        fresh = db.one("SELECT * FROM users WHERE id=?", (o["user_id"],))
+        bus.publish(o["user_id"], "order_paid",
+                    {"order_id": o["id"], "status": "paid",
+                     "amount": o["amount_bdt"], "purpose": o["purpose"],
+                     "balance": fresh["balance_bdt"],
+                     "plan_name": fresh["plan_name"]})
+        bus.publish(o["user_id"], "balance_changed",
+                    {"balance": fresh["balance_bdt"],
+                     "plan_name": fresh["plan_name"]})
+        telegram_notify(o["user_id"],
+                        f"Payment confirmed: BDT {o['amount_bdt']} "
+                        f"({o['purpose']}). Order {o['id']}")
+
+    def upgrade_charge(u, target):
+        """Prorated upgrade charge in whole BDT (ceil)."""
+        if not plan_active(u) or u["plan_id"] not in PLANS:
+            return target["price_bdt"]
+        diff = target["price_bdt"] - PLANS[u["plan_id"]]["price_bdt"]
+        if diff <= 0:
+            return 0
+        days = max(1, remaining_days(u))
+        return -(-diff * days // target["days"])  # ceil
+
+    # ---- auth ----
+    @app.post("/api/auth/register")
+    def register(body: AuthIn, request: Request):
+        email = body.email.strip().lower()
+        if "@" not in email or len(body.password) < 6:
+            raise HTTPException(400, "Valid email and 6+ char password needed")
+        if db.one("SELECT id FROM users WHERE email=?", (email,)):
+            raise HTTPException(400, "Email already registered")
+        referred_by = None
+        if body.referral_code.strip():
+            ref = db.one("SELECT id FROM users WHERE referral_code=?",
+                         (body.referral_code.strip().upper(),))
+            if not ref:
+                raise HTTPException(400, "Invalid referral code")
+            referred_by = ref["id"]
+        cur = db.x("INSERT INTO users(name,email,password_hash,referral_code,"
+                   "referred_by) VALUES(?,?,?,?,?)",
+                   (body.name.strip() or "User", email,
+                    hash_pw(body.password), new_referral_code(), referred_by))
+        u = db.one("SELECT * FROM users WHERE id=?", (cur.lastrowid,))
+        return {"token": make_token(
+                    u, request.headers.get("user-agent", "")),
+                "user": user_json(u)}
+
+    @app.post("/api/auth/login")
+    def login(body: AuthIn, request: Request):
+        key = f"{request.client.host}:{body.email.lower()}"
+        attempts = [t for t in login_attempts.get(key, [])
+                    if time.time() - t < 600]
+        if len(attempts) >= 10:
+            raise HTTPException(429, "Too many tries, wait 10 minutes")
+        login_attempts[key] = attempts + [time.time()]
+        u = db.one("SELECT * FROM users WHERE email=?",
+                   (body.email.strip().lower(),))
+        if not u or not check_pw(body.password, u["password_hash"]):
+            raise HTTPException(401, "Wrong email or password")
+        login_attempts.pop(key, None)
+        return {"token": make_token(
+                    u, request.headers.get("user-agent", "")),
+                "user": user_json(u)}
+
+    @app.get("/api/me")
+    def me(u=Depends(current_user)):
+        return {"user": user_json(u)}
+
+    @app.get("/health")
+    def health():
+        return {"ok": True}
+
+    # ---- orders / payment ----
+    @app.post("/api/orders")
+    def create_order(body: OrderIn, u=Depends(current_user)):
+        purpose = body.purpose or "wallet_topup"
+        plan_id = body.plan_id
+        if purpose == "plan" or (purpose == "wallet_topup" and plan_id):
+            plan = PLANS.get(plan_id or "")
+            if not plan or plan_id == "trial":
+                raise HTTPException(400, "Unknown plan")
+            amount, purpose = plan["price_bdt"], "plan"
+        elif purpose == "renew":
+            plan_id = plan_id or u["pending_plan_id"] or u["plan_id"]
+            plan = PLANS.get(plan_id or "")
+            if not plan or plan_id == "trial":
+                raise HTTPException(400, "No plan to renew, buy a plan first")
+            amount = plan["price_bdt"]
+        elif purpose == "upgrade":
+            plan = PLANS.get(plan_id or "")
+            if not plan or plan_id == "trial":
+                raise HTTPException(400, "Unknown plan")
+            if plan_active(u) and u["plan_id"] in PLANS and \
+                    PLANS[u["plan_id"]]["ram_mb"] >= plan["ram_mb"]:
+                raise HTTPException(
+                    400, "That is not an upgrade; use downgrade instead")
+            amount = upgrade_charge(u, plan)
+        else:
+            amount, purpose, plan_id = body.amount or 0, "wallet_topup", None
+            if amount < 10 or amount > 50000:
+                raise HTTPException(400, "Amount must be BDT 10-50000")
+        if body.bot_id:
+            own_bot(body.bot_id, u)  # 404 if not theirs
+        coupon, discount = coupon_discount(body.coupon_code, amount)
+        amount = amount - discount
+        order_id = "ord_" + secrets.token_hex(8)
+        db.x("INSERT INTO orders(id,user_id,purpose,plan_id,amount_bdt,"
+             "coupon_code,discount_bdt,meta_json) VALUES(?,?,?,?,?,?,?,?)",
+             (order_id, u["id"], purpose, plan_id, amount,
+              coupon["code"] if coupon else None, discount,
+              json.dumps({"bot_id": body.bot_id})))
+        if amount <= 0:
+            # Fully discounted: no gateway round-trip, fulfill now.
+            db.x("UPDATE orders SET status='paid', paid_at=? WHERE id=? "
+                 "AND status='pending'", (iso(now()), order_id))
+            fulfill_order(db.one("SELECT * FROM orders WHERE id=?",
+                                 (order_id,)))
+            return {"order_id": order_id, "payment_url": "",
+                    "amount": 0, "discount": discount, "status": "paid"}
+        try:
+            url = supportkori.create_payment(
+                cfg, amount, order_id, u["name"], u["email"],
+                transport=sk_transport)
+        except supportkori.SupportKoriError as e:
+            db.x("UPDATE orders SET status='failed' WHERE id=?", (order_id,))
+            bus.publish(u["id"], "order_failed",
+                        {"order_id": order_id, "status": "failed",
+                         "amount": amount})
+            raise HTTPException(502, f"Payment could not be created: {e}")
+        db.x("UPDATE orders SET payment_url=? WHERE id=?", (url, order_id))
+        return {"order_id": order_id, "payment_url": url,
+                "amount": amount, "discount": discount, "status": "pending"}
+
+    @app.get("/api/orders/{order_id}")
+    def order_status(order_id: str, u=Depends(current_user)):
+        o = db.one("SELECT * FROM orders WHERE id=?", (order_id,))
+        if not o or o["user_id"] != u["id"]:
+            raise HTTPException(404, "Order not found")
+        status = o["status"]
+        if status == "pending":
+            created = datetime.strptime(
+                o["created_at"], "%Y-%m-%d %H:%M:%S").replace(
+                tzinfo=timezone.utc)
+            if now() - created > timedelta(minutes=cfg.order_expire_minutes):
+                cur = db.x("UPDATE orders SET status='expired' WHERE id=? "
+                           "AND status='pending'", (order_id,))
+                status = "expired"
+                if cur.rowcount == 1:
+                    bus.publish(u["id"], "order_failed",
+                                {"order_id": order_id,
+                                 "status": "expired",
+                                 "amount": o["amount_bdt"]})
+        return {"order_id": order_id, "status": status,
+                "amount": o["amount_bdt"]}
+
+    @app.post("/api/webhooks/supportkori")
+    async def webhook(request: Request):
+        raw = await request.body()
+        sig = request.headers.get("x-supportkori-signature", "")
+        if not supportkori.verify_signature(
+                raw, sig, cfg.supportkori_webhook_secret):
+            raise HTTPException(401, "Invalid signature")
+        tx_id, amount, event = supportkori.parse_webhook(raw)
+        result = "ignored"
+        o = db.one("SELECT * FROM orders WHERE id=?", (tx_id,)) if tx_id else None
+        if o and amount is not None and abs(amount - o["amount_bdt"]) < 0.01:
+            # Atomic claim: only one webhook delivery can win.
+            cur = db.x("UPDATE orders SET status='paid', paid_at=? "
+                       "WHERE id=? AND status='pending'",
+                       (iso(now()), tx_id))
+            if cur.rowcount == 1:
+                fulfill_order(o)
+                result = "credited"
+            else:
+                result = "duplicate"
+        elif o:
+            result = "amount_mismatch"
+        db.x("INSERT INTO webhook_events(tx_id,raw,result) VALUES(?,?,?)",
+             (tx_id, raw.decode(errors="replace")[:4000], result))
+        return {"ok": True, "result": result}
+
+    # ---- bots ----
+    @app.get("/api/bots")
+    def list_bots(u=Depends(current_user)):
+        rows = db.q("SELECT * FROM bots WHERE user_id=? ORDER BY created_at DESC",
+                    (u["id"],))
+        return {"bots": [bot_json(b, with_stats=True) for b in rows]}
+
+    @app.post("/api/bots")
+    async def upload_bot(name: str = Form(...), plan_id: str = Form(...),
+                         env: str = Form("{}"),
+                         file: UploadFile = File(...),
+                         u=Depends(current_user)):
+        plan = PLANS.get(plan_id)
+        if not plan:
+            raise HTTPException(400, "Unknown plan")
+        if plan_id == "trial" and not (
+                plan_active(u) and u["plan_id"] == "trial"):
+            raise HTTPException(402, "Start the free trial first")
+        fname = (file.filename or "").lower()
+        if not (fname.endswith(".py") or fname.endswith(".zip")):
+            raise HTTPException(400, "Only .py or .zip file allowed")
+        data = await file.read()
+        if len(data) > cfg.max_upload_mb * 1024 * 1024:
+            raise HTTPException(400, f"File too big, max {cfg.max_upload_mb} MB")
+        try:
+            env_vars = json.loads(env or "{}")
+            assert isinstance(env_vars, dict)
+            env_vars = {str(k): str(v) for k, v in env_vars.items()
+                        if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))}
+        except Exception:
+            raise HTTPException(400, "Env vars must be a JSON object")
+        total = db.one("SELECT COUNT(*) c FROM bots")["c"]
+        if total >= cfg.max_bots:
+            raise HTTPException(503, "Server full, new bots paused")
+        # Payment gate: active matching/bigger plan, else wallet balance.
+        expires = None
+        if plan_active(u) and u["plan_id"] in PLANS and \
+                PLANS[u["plan_id"]]["ram_mb"] >= plan["ram_mb"]:
+            expires = u["plan_expires_at"]
+        elif u["balance_bdt"] >= plan["price_bdt"]:
+            bal = debit_if(u["id"], plan["price_bdt"], "bot_plan", plan_id)
+            if bal is None:
+                raise HTTPException(402, "Not enough balance")
+            expires = iso(now() + timedelta(days=plan["days"]))
+            db.x("UPDATE users SET plan_id=?, plan_name=?, plan_expires_at=? "
+                 "WHERE id=?", (plan["id"], plan["name"], expires, u["id"]))
+            bus.publish(u["id"], "balance_changed",
+                        {"balance": bal, "plan_name": plan["name"]})
+        else:
+            raise HTTPException(
+                402, f"Buy the {plan['name']} plan or add balance first")
+
+        bot_id = "bot_" + secrets.token_hex(6)
+        bot_dir = os.path.join(cfg.data_dir, "bots", bot_id)
+        code_dir = os.path.join(bot_dir, "code")
+        os.makedirs(code_dir, exist_ok=True)
+        try:
+            if fname.endswith(".py"):
+                with open(os.path.join(code_dir, "main.py"), "wb") as f:
+                    f.write(data)
+            else:
+                _extract_zip(data, code_dir, plan["disk_gb"])
+                _ensure_main(code_dir)
+        except HTTPException:
+            raise
+        except Exception as e:
+            raise HTTPException(400, f"Bad upload: {e}")
+        env_file = os.path.join(bot_dir, "env")
+        with open(env_file, "w") as f:
+            for k, v in env_vars.items():
+                f.write(f"{k}={v}\n")
+        os.chmod(env_file, 0o600)
+        container = f"bh-{bot_id}"
+        try:
+            docker.create(container, os.path.abspath(code_dir),
+                          os.path.abspath(env_file), plan)
+        except DockerError as e:
+            raise HTTPException(502, f"Container create failed: {e}")
+        db.x("INSERT INTO bots(id,user_id,name,plan_id,status,container_name,"
+             "env_json,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+             (bot_id, u["id"], name.strip()[:60] or "my-bot", plan_id,
+              "stopped", container,
+              json.dumps({k: "***" for k in env_vars}), expires))
+        b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        bus.publish(u["id"], "bot_status",
+                    {"bot_id": bot_id, "status": "stopped",
+                     "action": "created"})
+        return {"bot": bot_json(b)}
+
+    def _bot_action(bot_id, u, action):
+        b = own_bot(bot_id, u)
+        if b["status"] == "suspended":
+            raise HTTPException(403, "Bot suspended by admin")
+        if action in ("start", "restart"):
+            exp = parse_dt(b["expires_at"])
+            if exp and exp + timedelta(days=cfg.grace_days) <= now():
+                raise HTTPException(402, "Plan expired, renew to start bot")
+            plan = PLANS[b["plan_id"]]
+            if check_capacity(exclude_bot_id=bot_id) + plan["ram_mb"] \
+                    > cfg.bot_ram_budget_mb:
+                raise HTTPException(
+                    503, "Server RAM budget full, try again later")
+        try:
+            getattr(docker, action)(b["container_name"])
+        except DockerError as e:
+            raise HTTPException(502, f"Docker {action} failed: {e}")
+        if action == "stop":
+            db.x("UPDATE bots SET status='stopped' WHERE id=?", (bot_id,))
+            new_status = "stopped"
+        else:
+            db.x("UPDATE bots SET status='running', started_at=?, "
+                 "restart_count=0, crash_stopped=0, "
+                 "restart_window_start=NULL WHERE id=?",
+                 (iso(now()), bot_id))
+            new_status = "running"
+        bus.publish(u["id"], "bot_status",
+                    {"bot_id": bot_id, "status": new_status,
+                     "action": action})
+        return {"ok": True, "status": new_status}
+
+    @app.post("/api/bots/{bot_id}/start")
+    def start_bot(bot_id: str, u=Depends(current_user)):
+        return _bot_action(bot_id, u, "start")
+
+    @app.post("/api/bots/{bot_id}/stop")
+    def stop_bot(bot_id: str, u=Depends(current_user)):
+        return _bot_action(bot_id, u, "stop")
+
+    @app.post("/api/bots/{bot_id}/restart")
+    def restart_bot(bot_id: str, u=Depends(current_user)):
+        return _bot_action(bot_id, u, "restart")
+
+    @app.get("/api/bots/{bot_id}/logs")
+    def bot_logs(bot_id: str, u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        logs = strip_secrets(docker.logs(b["container_name"], tail=200),
+                             env_secrets(bot_id))
+        return {"logs": logs or "(no logs yet)"}
+
+    # ---- realtime (WebSocket) ----
+    # Close codes: 4401 auth failed, 4404 bot not found / not owner.
+    # Heartbeat: server sends {"type":"ping"} every 20s; client may
+    # reply {"type":"pong"} (ignored) - any inbound frame also proves
+    # the socket is alive. REST polling stays as fallback in the app.
+    WS_PING_SECONDS = 20
+
+    @app.websocket("/api/ws/events")
+    async def ws_events(ws: WebSocket):
+        await ws.accept()
+        u = ws_user(ws)
+        if not u:
+            await ws.close(code=4401)
+            return
+        q = bus.subscribe(u["id"])
+        try:
+            await ws.send_json({"type": "connected", "data": {}})
+
+            async def sender():
+                while True:
+                    try:
+                        payload = await asyncio.wait_for(
+                            q.get(), timeout=WS_PING_SECONDS)
+                        await ws.send_json(payload)
+                    except asyncio.TimeoutError:
+                        await ws.send_json({"type": "ping", "data": {}})
+
+            async def receiver():
+                while True:
+                    await ws.receive_text()  # pong/anything; raises on close
+
+            tasks = [asyncio.create_task(sender()),
+                     asyncio.create_task(receiver())]
+            done, pending = await asyncio.wait(
+                tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            # Retrieve exceptions (normal disconnect) so they are
+            # not logged as "Task exception was never retrieved".
+            await asyncio.gather(*tasks, return_exceptions=True)
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            bus.unsubscribe(u["id"], q)
+
+    @app.websocket("/api/ws/bots/{bot_id}/logs")
+    async def ws_bot_logs(ws: WebSocket, bot_id: str):
+        await ws.accept()
+        u = ws_user(ws)
+        if not u:
+            await ws.close(code=4401)
+            return
+        b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        if not b or b["user_id"] != u["id"]:
+            await ws.close(code=4404)
+            return
+        secrets_list = env_secrets(bot_id)
+        try:
+            stream = docker.open_log_stream(b["container_name"], tail=50)
+        except Exception:
+            await ws.close(code=4502)
+            return
+        try:
+            await ws.send_json({"type": "log_ready",
+                                "data": {"bot_id": bot_id,
+                                         "status": b["status"]}})
+
+            async def reader():
+                while True:
+                    # Blocking readline off the event loop; close()
+                    # kills the docker logs process, unblocking it.
+                    line = await asyncio.to_thread(stream.readline)
+                    if not line:
+                        await ws.send_json({"type": "log_ended",
+                                            "data": {"bot_id": bot_id}})
+                        return
+                    await ws.send_json({
+                        "type": "log",
+                        "data": {"bot_id": bot_id,
+                                 "line": strip_secrets(
+                                     line.rstrip("\n"), secrets_list)}})
+
+            async def pinger():
+                while True:
+                    await asyncio.sleep(WS_PING_SECONDS)
+                    await ws.send_json({"type": "ping", "data": {}})
+
+            async def receiver():
+                while True:
+                    await ws.receive_text()
+
+            tasks = [asyncio.create_task(reader()),
+                     asyncio.create_task(pinger()),
+                     asyncio.create_task(receiver())]
+            done, pending = await asyncio.wait(
+                tasks, return_when=asyncio.FIRST_COMPLETED)
+            for t in pending:
+                t.cancel()
+            # Retrieve exceptions (normal disconnect) so they are
+            # not logged as "Task exception was never retrieved".
+            await asyncio.gather(*tasks, return_exceptions=True)
+            try:
+                await ws.close(code=1000)
+            except RuntimeError:
+                pass
+        except (WebSocketDisconnect, RuntimeError):
+            pass
+        finally:
+            stream.close()  # kills `docker logs -f` subprocess
+
+    # ---- feature routes (renew/upgrade/files/env/etc.) ----
+    class RenewIn(BaseModel):
+        coupon_code: str = ""
+        bot_id: str | None = None
+
+    class UpgradeIn(BaseModel):
+        plan_id: str
+        coupon_code: str = ""
+        bot_id: str | None = None
+
+    class ToggleIn(BaseModel):
+        enabled: bool
+
+    class CouponValidateIn(BaseModel):
+        code: str
+        plan_id: str | None = None
+        amount: int | None = None
+
+    class TicketIn(BaseModel):
+        subject: str
+        body: str
+
+    class ReplyIn(BaseModel):
+        body: str
+
+    class PasswordIn(BaseModel):
+        current_password: str
+        new_password: str
+
+    class BulkBotsIn(BaseModel):
+        action: str
+        bot_ids: list
+
+    class TransferIn(BaseModel):
+        email: str
+        confirm: bool = False
+
+    class ScheduleIn(BaseModel):
+        time: str | None = None
+        auto_restart: bool | None = None
+
+    class RenameIn(BaseModel):
+        path: str
+        new_name: str
+
+    class FileContentIn(BaseModel):
+        path: str
+        content: str
+
+    class FolderIn(BaseModel):
+        path: str
+
+    class BulkFilesIn(BaseModel):
+        paths: list
+
+    class EnvIn(BaseModel):
+        vars: dict
+        apply: bool = True
+
+    class GithubIn(BaseModel):
+        name: str
+        plan_id: str
+        repo_url: str
+        branch: str = ""
+        env: dict = {}
+        token: str = ""  # optional, used once, never stored/logged
+
+    class CouponIn(BaseModel):
+        code: str
+        kind: str
+        value: int
+        expires_at: str | None = None
+        max_uses: int = 0
+
+    class AnnouncementIn(BaseModel):
+        title: str
+        body: str
+
+    class SettingsIn(BaseModel):
+        trial_enabled: bool
+
+    def get_setting(key, default=None):
+        row = db.one("SELECT value FROM settings WHERE key=?", (key,))
+        return row["value"] if row else default
+
+    def trial_enabled():
+        v = get_setting("trial_enabled")
+        return cfg.trial_enabled if v is None else v == "1"
+
+    def wallet_paid_order(u, purpose, plan_id, amount, coupon, discount,
+                          meta=None):
+        """Debit wallet, record a paid order (invoice), fulfill it."""
+        bal = debit_if(u["id"], amount, purpose, plan_id)
+        if bal is None:
+            raise HTTPException(
+                402, "Not enough wallet balance. Add balance or pay "
+                "by gateway payment instead.")
+        order_id = "ord_" + secrets.token_hex(8)
+        db.x("INSERT INTO orders(id,user_id,purpose,plan_id,amount_bdt,"
+             "status,paid_at,coupon_code,discount_bdt,meta_json) "
+             "VALUES(?,?,?,?,?,'paid',?,?,?,?)",
+             (order_id, u["id"], purpose, plan_id, amount, iso(now()),
+              coupon["code"] if coupon else None, discount,
+              json.dumps(meta or {})))
+        try:
+            fulfill_order(db.one("SELECT * FROM orders WHERE id=?",
+                                 (order_id,)))
+        except Exception:
+            credit(u["id"], amount, "refund", order_id)
+            db.x("UPDATE orders SET status='failed' WHERE id=?", (order_id,))
+            raise HTTPException(500, "Could not apply, wallet refunded")
+        return order_id
+
+    # ---- plan: renew / upgrade / downgrade / trial / auto-renew ----
+    @app.get("/api/plan")
+    def plan_info(u=Depends(current_user)):
+        return {"plan_id": u["plan_id"], "plan_name": u["plan_name"],
+                "plan_expires_at": u["plan_expires_at"],
+                "active": plan_active(u),
+                "remaining_days": remaining_days(u),
+                "auto_renew": bool(u["auto_renew"]),
+                "pending_plan_id": u["pending_plan_id"],
+                "grace_days": cfg.grace_days,
+                "trial": {"enabled": trial_enabled(),
+                          "used": bool(u["trial_used"]),
+                          "ram_mb": PLANS["trial"]["ram_mb"],
+                          "days": PLANS["trial"]["days"]},
+                "plans": [PLANS[k] for k in ("starter", "pro", "plus")]}
+
+    @app.post("/api/plan/renew")
+    def renew_wallet(body: RenewIn, u=Depends(current_user)):
+        """Wallet renew. Gateway-payment renew: POST /api/orders
+        with purpose='renew' (same extension logic on webhook)."""
+        plan_id = u["pending_plan_id"] or u["plan_id"]
+        plan = PLANS.get(plan_id or "")
+        if not plan or plan_id == "trial":
+            raise HTTPException(400, "No plan to renew, buy a plan first")
+        if body.bot_id:
+            own_bot(body.bot_id, u)
+        coupon, discount = coupon_discount(body.coupon_code,
+                                           plan["price_bdt"])
+        amount = plan["price_bdt"] - discount
+        oid = wallet_paid_order(u, "renew", plan_id, amount, coupon,
+                                discount, {"bot_id": body.bot_id})
+        fresh = db.one("SELECT * FROM users WHERE id=?", (u["id"],))
+        return {"ok": True, "order_id": oid, "amount": amount,
+                "discount": discount, "balance": fresh["balance_bdt"],
+                "plan_expires_at": fresh["plan_expires_at"]}
+
+    @app.post("/api/plan/auto-renew")
+    def set_auto_renew(body: ToggleIn, u=Depends(current_user)):
+        db.x("UPDATE users SET auto_renew=? WHERE id=?",
+             (1 if body.enabled else 0, u["id"]))
+        return {"ok": True, "auto_renew": body.enabled}
+
+    @app.get("/api/plan/upgrade-quote")
+    def upgrade_quote(plan_id: str, u=Depends(current_user)):
+        plan = PLANS.get(plan_id)
+        if not plan or plan_id == "trial":
+            raise HTTPException(400, "Unknown plan")
+        current = PLANS.get(u["plan_id"] or "")
+        is_upgrade = not (plan_active(u) and current and
+                          current["ram_mb"] >= plan["ram_mb"])
+        return {"plan_id": plan_id, "is_upgrade": is_upgrade,
+                "charge_bdt": upgrade_charge(u, plan) if is_upgrade else 0,
+                "remaining_days": remaining_days(u),
+                "current_plan_id": u["plan_id"],
+                "note": "Upgrade charge is prorated by remaining days; "
+                        "expiry date stays the same." if is_upgrade else
+                        "Downgrade is free and applies at next renewal."}
+
+    @app.post("/api/plan/upgrade")
+    def upgrade_wallet(body: UpgradeIn, u=Depends(current_user)):
+        """Wallet upgrade (prorated). Gateway: POST /api/orders
+        purpose='upgrade'. Container limits are recreated."""
+        plan = PLANS.get(body.plan_id)
+        if not plan or body.plan_id == "trial":
+            raise HTTPException(400, "Unknown plan")
+        if plan_active(u) and u["plan_id"] in PLANS and \
+                PLANS[u["plan_id"]]["ram_mb"] >= plan["ram_mb"]:
+            raise HTTPException(400, "Not an upgrade; use downgrade")
+        if body.bot_id:
+            own_bot(body.bot_id, u)
+        charge = upgrade_charge(u, plan)
+        coupon, discount = coupon_discount(body.coupon_code, charge)
+        amount = charge - discount
+        oid = wallet_paid_order(u, "upgrade", body.plan_id, amount,
+                                coupon, discount, {"bot_id": body.bot_id})
+        fresh = db.one("SELECT * FROM users WHERE id=?", (u["id"],))
+        return {"ok": True, "order_id": oid, "amount": amount,
+                "discount": discount, "balance": fresh["balance_bdt"],
+                "plan_name": fresh["plan_name"],
+                "plan_expires_at": fresh["plan_expires_at"]}
+
+    @app.post("/api/plan/downgrade")
+    def downgrade(body: UpgradeIn, u=Depends(current_user)):
+        """Free; takes effect at next renewal/auto-renew. Current
+        cycle keeps the bigger plan until expiry (no refund)."""
+        plan = PLANS.get(body.plan_id)
+        if not plan or body.plan_id == "trial":
+            raise HTTPException(400, "Unknown plan")
+        if not plan_active(u) or u["plan_id"] not in PLANS:
+            raise HTTPException(400, "No active plan to downgrade")
+        if PLANS[u["plan_id"]]["ram_mb"] <= plan["ram_mb"]:
+            raise HTTPException(400, "Not a downgrade; use upgrade")
+        db.x("UPDATE users SET pending_plan_id=? WHERE id=?",
+             (body.plan_id, u["id"]))
+        return {"ok": True, "pending_plan_id": body.plan_id,
+                "note": "Applies at next renewal; current plan runs "
+                        "until expiry."}
+
+    @app.post("/api/plan/trial")
+    def start_trial(u=Depends(current_user)):
+        if not trial_enabled():
+            raise HTTPException(403, "Free trial is turned off")
+        if u["trial_used"]:
+            raise HTTPException(400, "Trial already used")
+        if plan_active(u):
+            raise HTTPException(400, "You already have an active plan")
+        plan = PLANS["trial"]
+        expires = iso(now() + timedelta(days=plan["days"]))
+        db.x("UPDATE users SET trial_used=1, plan_id='trial', "
+             "plan_name='Trial', plan_expires_at=? WHERE id=?",
+             (expires, u["id"]))
+        bus.publish(u["id"], "balance_changed",
+                    {"balance": u["balance_bdt"], "plan_name": "Trial"})
+        return {"ok": True, "plan_name": "Trial",
+                "plan_expires_at": expires, "ram_mb": plan["ram_mb"]}
+
+    # ---- coupons / referral / transactions / invoices ----
+    @app.post("/api/coupons/validate")
+    def validate_coupon(body: CouponValidateIn, u=Depends(current_user)):
+        base = body.amount or 0
+        if body.plan_id and body.plan_id in PLANS:
+            base = PLANS[body.plan_id]["price_bdt"]
+        coupon, discount = coupon_discount(body.code, base)
+        return {"valid": True, "code": coupon["code"],
+                "discount_bdt": discount, "payable_bdt": base - discount}
+
+    @app.get("/api/referral")
+    def referral_info(u=Depends(current_user)):
+        rows = db.q("SELECT * FROM referral_earnings WHERE referrer_id=? "
+                    "ORDER BY id DESC LIMIT 100", (u["id"],))
+        total = sum(r["amount_bdt"] for r in rows)
+        referred = db.one("SELECT COUNT(*) c FROM users WHERE referred_by=?",
+                          (u["id"],))["c"]
+        return {"code": u["referral_code"], "percent": cfg.referral_percent,
+                "referred_count": referred, "total_earned_bdt": total,
+                "earnings": [dict(r) for r in rows]}
+
+    @app.get("/api/transactions")
+    def transactions(u=Depends(current_user)):
+        rows = db.q("SELECT * FROM transactions WHERE user_id=? "
+                    "ORDER BY id DESC LIMIT 200", (u["id"],))
+        return {"balance": u["balance_bdt"],
+                "transactions": [dict(r) for r in rows]}
+
+    @app.get("/api/orders")
+    def list_orders(u=Depends(current_user)):
+        rows = db.q("SELECT id,purpose,plan_id,amount_bdt,discount_bdt,"
+                    "coupon_code,status,created_at,paid_at FROM orders "
+                    "WHERE user_id=? ORDER BY created_at DESC LIMIT 200",
+                    (u["id"],))
+        return {"orders": [dict(r) for r in rows]}
+
+    @app.get("/api/orders/{order_id}/receipt")
+    def order_receipt(order_id: str, u=Depends(current_user)):
+        o = db.one("SELECT * FROM orders WHERE id=?", (order_id,))
+        if not o or o["user_id"] != u["id"]:
+            raise HTTPException(404, "Order not found")
+        plan_name = PLANS[o["plan_id"]]["name"] if o["plan_id"] in PLANS \
+            else "-"
+        text = (
+            "BOT HOSTING - PAYMENT RECEIPT\n"
+            "=============================\n"
+            f"Order ID   : {o['id']}\n"
+            f"Customer   : {u['name']} <{u['email']}>\n"
+            f"Purpose    : {o['purpose']}\n"
+            f"Plan       : {plan_name}\n"
+            f"Discount   : BDT {o['discount_bdt']}"
+            f"{' (coupon ' + o['coupon_code'] + ')' if o['coupon_code'] else ''}\n"
+            f"Amount paid: BDT {o['amount_bdt']}\n"
+            f"Status     : {o['status']}\n"
+            f"Created    : {o['created_at']} UTC\n"
+            f"Paid at    : {o['paid_at'] or '-'} UTC\n")
+        return Response(text, media_type="text/plain", headers={
+            "Content-Disposition":
+                f'attachment; filename="receipt-{order_id}.txt"'})
+
+    # ---- announcement ----
+    @app.get("/api/announcement")
+    def announcement(u=Depends(current_user)):
+        row = db.one("SELECT * FROM announcements WHERE active=1 "
+                     "ORDER BY id DESC LIMIT 1")
+        return {"announcement": dict(row) if row else None}
+
+    # ---- support tickets ----
+    @app.post("/api/tickets")
+    def create_ticket(body: TicketIn, u=Depends(current_user)):
+        if not body.subject.strip() or not body.body.strip():
+            raise HTTPException(400, "Subject and message needed")
+        cur = db.x("INSERT INTO tickets(user_id,subject) VALUES(?,?)",
+                   (u["id"], body.subject.strip()[:120]))
+        tid = cur.lastrowid
+        db.x("INSERT INTO ticket_messages(ticket_id,sender,body) "
+             "VALUES(?,'user',?)", (tid, body.body.strip()[:4000]))
+        return {"ticket_id": tid, "status": "open"}
+
+    @app.get("/api/tickets")
+    def list_tickets(u=Depends(current_user)):
+        rows = db.q("SELECT * FROM tickets WHERE user_id=? "
+                    "ORDER BY updated_at DESC", (u["id"],))
+        return {"tickets": [dict(r) for r in rows]}
+
+    def own_ticket(ticket_id, u):
+        t = db.one("SELECT * FROM tickets WHERE id=?", (ticket_id,))
+        if not t or t["user_id"] != u["id"]:
+            raise HTTPException(404, "Ticket not found")
+        return t
+
+    @app.get("/api/tickets/{ticket_id}")
+    def get_ticket(ticket_id: int, u=Depends(current_user)):
+        t = own_ticket(ticket_id, u)
+        msgs = db.q("SELECT * FROM ticket_messages WHERE ticket_id=? "
+                    "ORDER BY id", (ticket_id,))
+        return {"ticket": dict(t), "messages": [dict(m) for m in msgs]}
+
+    @app.post("/api/tickets/{ticket_id}/reply")
+    def reply_ticket(ticket_id: int, body: ReplyIn,
+                     u=Depends(current_user)):
+        own_ticket(ticket_id, u)
+        if not body.body.strip():
+            raise HTTPException(400, "Message needed")
+        db.x("INSERT INTO ticket_messages(ticket_id,sender,body) "
+             "VALUES(?,'user',?)", (ticket_id, body.body.strip()[:4000]))
+        db.x("UPDATE tickets SET status='open', updated_at=? WHERE id=?",
+             (iso(now()), ticket_id))
+        return {"ok": True}
+
+    @app.post("/api/tickets/{ticket_id}/close")
+    def close_ticket(ticket_id: int, u=Depends(current_user)):
+        own_ticket(ticket_id, u)
+        db.x("UPDATE tickets SET status='closed', updated_at=? WHERE id=?",
+             (iso(now()), ticket_id))
+        return {"ok": True, "status": "closed"}
+
+    # ---- telegram linking ----
+    @app.get("/api/telegram")
+    def telegram_status(u=Depends(current_user)):
+        return {"configured": bool(cfg.telegram_bot_token),
+                "linked": bool(u["telegram_chat_id"]),
+                "link_code": u["telegram_link_code"]}
+
+    @app.post("/api/telegram/link-code")
+    def telegram_link_code(u=Depends(current_user)):
+        if not cfg.telegram_bot_token:
+            raise HTTPException(
+                503, "Telegram notifications not configured on server "
+                "(TELEGRAM_BOT_TOKEN missing)")
+        code = "".join(secrets.choice("ABCDEFGHJKMNPQRSTUVWXYZ23456789")
+                       for _ in range(8))
+        db.x("UPDATE users SET telegram_link_code=? WHERE id=?",
+             (code, u["id"]))
+        return {"code": code,
+                "instructions": "Open the notification bot in Telegram "
+                f"and send: /start {code}"}
+
+    @app.post("/api/telegram/unlink")
+    def telegram_unlink(u=Depends(current_user)):
+        db.x("UPDATE users SET telegram_chat_id=NULL, "
+             "telegram_link_code=NULL WHERE id=?", (u["id"],))
+        return {"ok": True, "linked": False}
+
+    @app.post("/api/telegram/test")
+    def telegram_test(u=Depends(current_user)):
+        if not u["telegram_chat_id"]:
+            raise HTTPException(400, "Telegram not linked yet")
+        ok = telegram_send(u["telegram_chat_id"],
+                           "Bot Hosting test notification.")
+        if not ok:
+            raise HTTPException(502, "Telegram send failed")
+        return {"ok": True}
+
+    # ---- account: password + sessions ----
+    def current_jti(authorization):
+        try:
+            payload = jwt.decode(authorization[7:], cfg.jwt_secret,
+                                 algorithms=["HS256"])
+            return payload.get("jti")
+        except Exception:
+            return None
+
+    @app.post("/api/account/change-password")
+    def change_password(body: PasswordIn, request: Request,
+                        authorization: str = Header(default=""),
+                        u=Depends(current_user)):
+        if not check_pw(body.current_password, u["password_hash"]):
+            raise HTTPException(401, "Current password is wrong")
+        if len(body.new_password) < 6:
+            raise HTTPException(400, "New password must be 6+ characters")
+        db.x("UPDATE users SET password_hash=?, "
+             "token_version=token_version+1 WHERE id=?",
+             (hash_pw(body.new_password), u["id"]))
+        db.x("UPDATE sessions SET revoked=1 WHERE user_id=?", (u["id"],))
+        fresh = db.one("SELECT * FROM users WHERE id=?", (u["id"],))
+        return {"ok": True, "token": make_token(
+            fresh, request.headers.get("user-agent", ""))}
+
+    @app.get("/api/account/sessions")
+    def list_sessions(authorization: str = Header(default=""),
+                      u=Depends(current_user)):
+        jti = current_jti(authorization)
+        rows = db.q("SELECT jti,device,created_at,last_seen,revoked FROM "
+                    "sessions WHERE user_id=? ORDER BY created_at DESC",
+                    (u["id"],))
+        return {"sessions": [dict(r) | {"current": r["jti"] == jti}
+                             for r in rows]}
+
+    @app.post("/api/account/sessions/revoke-others")
+    def revoke_others(authorization: str = Header(default=""),
+                      u=Depends(current_user)):
+        jti = current_jti(authorization)
+        cur = db.x("UPDATE sessions SET revoked=1 WHERE user_id=? AND "
+                   "revoked=0 AND jti<>?", (u["id"], jti or ""))
+        return {"ok": True, "revoked": cur.rowcount}
+
+    @app.post("/api/account/sessions/{jti}/revoke")
+    def revoke_session(jti: str, u=Depends(current_user)):
+        cur = db.x("UPDATE sessions SET revoked=1 WHERE jti=? AND user_id=?",
+                   (jti, u["id"]))
+        if cur.rowcount != 1:
+            raise HTTPException(404, "Session not found")
+        return {"ok": True}
+
+    # ---- bot delete / bulk / clone / transfer / schedule / usage ----
+    def delete_bot_record(b):
+        try:
+            docker.stop(b["container_name"])
+        except Exception:
+            pass
+        docker.remove(b["container_name"])
+        shutil.rmtree(bot_dir(b["id"]), ignore_errors=True)
+        db.x("DELETE FROM usage_samples WHERE bot_id=?", (b["id"],))
+        db.x("DELETE FROM bots WHERE id=?", (b["id"],))
+
+    @app.delete("/api/bots/{bot_id}")
+    def delete_bot(bot_id: str, u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        delete_bot_record(b)
+        bus.publish(u["id"], "bot_status",
+                    {"bot_id": bot_id, "status": "deleted",
+                     "action": "delete"})
+        return {"ok": True}
+
+    @app.post("/api/bots/bulk")
+    def bulk_bots(body: BulkBotsIn, u=Depends(current_user)):
+        if body.action not in ("start", "stop", "restart", "delete",
+                               "renew"):
+            raise HTTPException(400, "Unknown bulk action")
+        if not body.bot_ids or len(body.bot_ids) > 50:
+            raise HTTPException(400, "Select 1-50 bots")
+        results = []
+        for bot_id in body.bot_ids:
+            try:
+                b = own_bot(str(bot_id), u)
+                if body.action == "delete":
+                    delete_bot_record(b)
+                    results.append({"bot_id": bot_id, "ok": True,
+                                    "status": "deleted"})
+                elif body.action == "renew":
+                    plan = PLANS[b["plan_id"]]
+                    if b["plan_id"] == "trial":
+                        raise HTTPException(400, "Trial cannot renew")
+                    bal = debit_if(u["id"], plan["price_bdt"],
+                                   "bulk_renew", bot_id)
+                    if bal is None:
+                        raise HTTPException(402, "Not enough balance")
+                    expires = extend_expiry(b["expires_at"], plan["days"])
+                    db.x("UPDATE bots SET expires_at=? WHERE id=?",
+                         (expires, bot_id))
+                    results.append({"bot_id": bot_id, "ok": True,
+                                    "expires_at": expires,
+                                    "charged_bdt": plan["price_bdt"]})
+                else:
+                    r = _bot_action(str(bot_id), u, body.action)
+                    results.append({"bot_id": bot_id, "ok": True,
+                                    "status": r["status"]})
+            except HTTPException as e:
+                results.append({"bot_id": bot_id, "ok": False,
+                                "error": e.detail})
+        fresh = db.one("SELECT balance_bdt FROM users WHERE id=?",
+                       (u["id"],))
+        return {"results": results, "balance": fresh["balance_bdt"]}
+
+    @app.post("/api/bots/{bot_id}/clone")
+    def clone_bot(bot_id: str, u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        total = db.one("SELECT COUNT(*) c FROM bots")["c"]
+        if total >= cfg.max_bots:
+            raise HTTPException(503, "Server full, new bots paused")
+        new_id = "bot_" + secrets.token_hex(6)
+        shutil.copytree(bot_dir(bot_id), bot_dir(new_id),
+                        ignore=shutil.ignore_patterns(".packages"))
+        plan = PLANS[b["plan_id"]]
+        container = f"bh-{new_id}"
+        try:
+            docker.create(container, os.path.abspath(code_dir(new_id)),
+                          os.path.abspath(os.path.join(
+                              bot_dir(new_id), "env")), plan)
+        except DockerError as e:
+            shutil.rmtree(bot_dir(new_id), ignore_errors=True)
+            raise HTTPException(502, f"Container create failed: {e}")
+        db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
+             "container_name,env_json,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+             (new_id, u["id"], (b["name"] + " copy")[:60], b["plan_id"],
+              "stopped", container, b["env_json"], b["expires_at"]))
+        nb = db.one("SELECT * FROM bots WHERE id=?", (new_id,))
+        return {"bot": bot_json(nb),
+                "note": "Clone shares the original expiry date."}
+
+    @app.post("/api/bots/{bot_id}/transfer")
+    def transfer_bot(bot_id: str, body: TransferIn,
+                     u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        if not body.confirm:
+            raise HTTPException(400, "Confirm the transfer first")
+        target = db.one("SELECT * FROM users WHERE email=?",
+                        (body.email.strip().lower(),))
+        if not target:
+            rows = db.q("SELECT * FROM users WHERE name=?",
+                        (body.email.strip(),))
+            target = rows[0] if len(rows) == 1 else None
+        if not target:
+            raise HTTPException(404, "No user with that email/username")
+        if target["id"] == u["id"]:
+            raise HTTPException(400, "Bot is already yours")
+        db.x("UPDATE bots SET user_id=? WHERE id=?", (target["id"], bot_id))
+        bus.publish(target["id"], "bot_status",
+                    {"bot_id": bot_id, "status": b["status"],
+                     "action": "transferred_in"})
+        bus.publish(u["id"], "bot_status",
+                    {"bot_id": bot_id, "status": "transferred",
+                     "action": "transferred_out"})
+        telegram_notify(target["id"],
+                        f"Bot '{b['name']}' was transferred to you.")
+        return {"ok": True, "to": target["email"]}
+
+    @app.post("/api/bots/{bot_id}/schedule")
+    def bot_schedule(bot_id: str, body: ScheduleIn,
+                     u=Depends(current_user)):
+        own_bot(bot_id, u)
+        if body.time is not None and body.time != "":
+            if not re.fullmatch(r"([01]\d|2[0-3]):[0-5]\d", body.time):
+                raise HTTPException(400, "Time must be HH:MM (24h, UTC)")
+            db.x("UPDATE bots SET restart_schedule=? WHERE id=?",
+                 (body.time, bot_id))
+        elif body.time == "":
+            db.x("UPDATE bots SET restart_schedule=NULL WHERE id=?",
+                 (bot_id,))
+        if body.auto_restart is not None:
+            db.x("UPDATE bots SET auto_restart=? WHERE id=?",
+                 (1 if body.auto_restart else 0, bot_id))
+        b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        return {"ok": True, "restart_schedule": b["restart_schedule"],
+                "auto_restart": bool(b["auto_restart"]),
+                "note": "Schedule time is UTC."}
+
+    @app.get("/api/bots/{bot_id}/usage")
+    def bot_usage(bot_id: str, hours: int = 24,
+                  u=Depends(current_user)):
+        own_bot(bot_id, u)
+        hours = max(1, min(hours, 168))
+        since = iso(now() - timedelta(hours=hours))
+        rows = db.q("SELECT ram_mb,cpu_percent,created_at FROM "
+                    "usage_samples WHERE bot_id=? AND created_at>=? "
+                    "ORDER BY id", (bot_id, since))
+        return {"samples": [dict(r) for r in rows],
+                "sample_every_seconds": cfg.usage_sample_seconds}
+
+    # ---- logs search / download / clear ----
+    def filtered_logs(b, q="", level=""):
+        text = strip_secrets(docker.logs(b["container_name"], tail=1000),
+                             env_secrets(b["id"]))
+        lines = text.splitlines()
+        if q:
+            lines = [ln for ln in lines if q.lower() in ln.lower()]
+        if level:
+            lines = [ln for ln in lines if level.lower() in ln.lower()]
+        return "\n".join(lines)
+
+    @app.get("/api/bots/{bot_id}/logs/search")
+    def logs_search(bot_id: str, q: str = "", level: str = "",
+                    u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        out = filtered_logs(b, q, level)
+        return {"logs": out or "(no matching log lines)",
+                "lines": len(out.splitlines()) if out else 0}
+
+    @app.get("/api/bots/{bot_id}/logs/download")
+    def logs_download(bot_id: str, q: str = "",
+                      u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        return Response(filtered_logs(b, q), media_type="text/plain",
+                        headers={"Content-Disposition":
+                                 f'attachment; filename="{bot_id}-logs.txt"'})
+
+    @app.post("/api/bots/{bot_id}/logs/clear")
+    def logs_clear(bot_id: str, u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        try:
+            docker.clear_logs(b["container_name"])
+        except DockerError as e:
+            raise HTTPException(502, str(e))
+        return {"ok": True}
+
+    # ---- file manager ----
+    @app.get("/api/bots/{bot_id}/files")
+    def list_files(bot_id: str, path: str = "", q: str = "",
+                   u=Depends(current_user)):
+        own_bot(bot_id, u)
+        base, rel = safe_code_path(bot_id, path)
+        if not os.path.isdir(base):
+            raise HTTPException(404, "Folder not found")
+        entries = []
+        if q:
+            for root, dirs, files in os.walk(base):
+                dirs[:] = [d for d in dirs if d != ".packages"]
+                for name in dirs + files:
+                    if q.lower() in name.lower():
+                        full = os.path.join(root, name)
+                        entries.append(_file_entry(bot_id, full))
+                    if len(entries) >= 200:
+                        break
+        else:
+            for name in sorted(os.listdir(base)):
+                if name == ".packages":
+                    continue
+                entries.append(_file_entry(
+                    bot_id, os.path.join(base, name)))
+        entries.sort(key=lambda e: (not e["is_dir"], e["name"].lower()))
+        return {"path": rel, "entries": entries}
+
+    def _file_entry(bot_id, full):
+        rel = os.path.relpath(full, code_dir(bot_id)).replace(os.sep, "/")
+        st = os.stat(full)
+        return {"name": os.path.basename(full), "path": rel,
+                "is_dir": os.path.isdir(full),
+                "size": 0 if os.path.isdir(full) else st.st_size,
+                "modified": iso(datetime.fromtimestamp(
+                    st.st_mtime, timezone.utc))}
+
+    @app.post("/api/bots/{bot_id}/files/upload")
+    async def upload_files(bot_id: str, path: str = Form(""),
+                           files: list[UploadFile] = File(...),
+                           u=Depends(current_user)):
+        own_bot(bot_id, u)
+        dest_dir, _ = safe_code_path(bot_id, path)
+        os.makedirs(dest_dir, exist_ok=True)
+        saved = []
+        for f in files[:20]:
+            name = os.path.basename((f.filename or "").replace("\\", "/"))
+            if not name or name.startswith(".packages"):
+                continue
+            data = await f.read()
+            if len(data) > cfg.max_upload_mb * 1024 * 1024:
+                raise HTTPException(
+                    400, f"{name} too big, max {cfg.max_upload_mb} MB")
+            with open(os.path.join(dest_dir, name), "wb") as out:
+                out.write(data)
+            saved.append(name)
+        if not saved:
+            raise HTTPException(400, "No valid files uploaded")
+        return {"ok": True, "saved": saved,
+                "note": "Restart the bot to apply file changes."}
+
+    @app.post("/api/bots/{bot_id}/files/folder")
+    def create_folder(bot_id: str, body: FolderIn,
+                      u=Depends(current_user)):
+        own_bot(bot_id, u)
+        dest, rel = safe_code_path(bot_id, body.path)
+        if not rel:
+            raise HTTPException(400, "Folder name needed")
+        os.makedirs(dest, exist_ok=True)
+        return {"ok": True, "path": rel}
+
+    @app.post("/api/bots/{bot_id}/files/rename")
+    def rename_file(bot_id: str, body: RenameIn,
+                    u=Depends(current_user)):
+        own_bot(bot_id, u)
+        src, rel = safe_code_path(bot_id, body.path)
+        if not rel or not os.path.exists(src):
+            raise HTTPException(404, "File not found")
+        new_name = os.path.basename(body.new_name.replace("\\", "/"))
+        if not new_name or new_name in (".", "..", ".packages"):
+            raise HTTPException(400, "Invalid new name")
+        dest = os.path.join(os.path.dirname(src), new_name)
+        if os.path.exists(dest):
+            raise HTTPException(400, "A file with that name already exists")
+        os.rename(src, dest)
+        new_rel = os.path.relpath(dest, code_dir(bot_id)).replace(
+            os.sep, "/")
+        return {"ok": True, "path": new_rel,
+                "note": "Restart the bot to apply file changes."}
+
+    @app.get("/api/bots/{bot_id}/files/content")
+    def file_content(bot_id: str, path: str, u=Depends(current_user)):
+        own_bot(bot_id, u)
+        dest, rel = safe_code_path(bot_id, path)
+        if not os.path.isfile(dest):
+            raise HTTPException(404, "File not found")
+        if os.path.getsize(dest) > 512 * 1024:
+            raise HTTPException(400, "File too big to edit (max 512 KB)")
+        try:
+            with open(dest, encoding="utf-8") as f:
+                content = f.read()
+        except (UnicodeDecodeError, OSError):
+            raise HTTPException(400, "Binary file cannot be edited")
+        return {"path": rel, "content": content}
+
+    @app.put("/api/bots/{bot_id}/files/content")
+    def save_file_content(bot_id: str, body: FileContentIn,
+                          u=Depends(current_user)):
+        own_bot(bot_id, u)
+        dest, rel = safe_code_path(bot_id, body.path)
+        if not rel:
+            raise HTTPException(400, "File path needed")
+        if len(body.content.encode()) > 512 * 1024:
+            raise HTTPException(400, "Content too big (max 512 KB)")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(body.content)
+        return {"ok": True, "path": rel,
+                "note": "Restart the bot to apply file changes."}
+
+    @app.delete("/api/bots/{bot_id}/files")
+    def delete_file(bot_id: str, path: str, u=Depends(current_user)):
+        own_bot(bot_id, u)
+        dest, rel = safe_code_path(bot_id, path)
+        if not rel or not os.path.exists(dest):
+            raise HTTPException(404, "File not found")
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        else:
+            os.remove(dest)
+        return {"ok": True}
+
+    @app.get("/api/bots/{bot_id}/files/download")
+    def download_file(bot_id: str, path: str, u=Depends(current_user)):
+        own_bot(bot_id, u)
+        dest, rel = safe_code_path(bot_id, path)
+        if not os.path.isfile(dest):
+            raise HTTPException(404, "File not found")
+        return FileResponse(dest, filename=os.path.basename(dest))
+
+    @app.post("/api/bots/{bot_id}/files/bulk-delete")
+    def bulk_delete_files(bot_id: str, body: BulkFilesIn,
+                          u=Depends(current_user)):
+        own_bot(bot_id, u)
+        results = []
+        for path in body.paths[:100]:
+            try:
+                dest, rel = safe_code_path(bot_id, str(path))
+                if not rel or not os.path.exists(dest):
+                    raise HTTPException(404, "Not found")
+                if os.path.isdir(dest):
+                    shutil.rmtree(dest)
+                else:
+                    os.remove(dest)
+                results.append({"path": path, "ok": True})
+            except HTTPException as e:
+                results.append({"path": path, "ok": False,
+                                "error": e.detail})
+        return {"results": results}
+
+    @app.post("/api/bots/{bot_id}/files/bulk-download")
+    def bulk_download_files(bot_id: str, body: BulkFilesIn,
+                            u=Depends(current_user)):
+        own_bot(bot_id, u)
+        import io as _io
+        buf = _io.BytesIO()
+        total = 0
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            for path in body.paths[:100]:
+                dest, rel = safe_code_path(bot_id, str(path))
+                if os.path.isfile(dest):
+                    total += os.path.getsize(dest)
+                    if total > 50 * 1024 * 1024:
+                        raise HTTPException(400, "Selection too big (50 MB)")
+                    z.write(dest, rel)
+                elif os.path.isdir(dest):
+                    for root, dirs, files in os.walk(dest):
+                        dirs[:] = [d for d in dirs if d != ".packages"]
+                        for name in files:
+                            full = os.path.join(root, name)
+                            total += os.path.getsize(full)
+                            if total > 50 * 1024 * 1024:
+                                raise HTTPException(
+                                    400, "Selection too big (50 MB)")
+                            z.write(full, os.path.relpath(
+                                full, code_dir(bot_id)))
+        return Response(buf.getvalue(), media_type="application/zip",
+                        headers={"Content-Disposition":
+                                 f'attachment; filename="{bot_id}-files.zip"'})
+
+    # ---- env editor (values never returned raw) ----
+    @app.get("/api/bots/{bot_id}/env")
+    def get_env(bot_id: str, u=Depends(current_user)):
+        own_bot(bot_id, u)
+        env = read_env(bot_id)
+        return {"vars": [{"key": k, "value": "***", "has_value": bool(v)}
+                         for k, v in sorted(env.items())]}
+
+    @app.put("/api/bots/{bot_id}/env")
+    def put_env(bot_id: str, body: EnvIn, u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        env = read_env(bot_id)
+        for k, v in body.vars.items():
+            if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k)):
+                raise HTTPException(400, f"Invalid env key: {k}")
+            if v is None:
+                env.pop(k, None)
+            elif v == "***":
+                continue  # masked placeholder = keep existing value
+            else:
+                if "\n" in str(v):
+                    raise HTTPException(400, "Env value cannot have newline")
+                env[str(k)] = str(v)
+        write_env(bot_id, env)
+        applied = False
+        if body.apply:
+            try:
+                recreate_container(
+                    db.one("SELECT * FROM bots WHERE id=?", (bot_id,)))
+                applied = True
+            except Exception as e:
+                raise HTTPException(
+                    502, f"Env saved but container recreate failed: {e}")
+        return {"ok": True, "applied": applied,
+                "vars": [{"key": k, "value": "***"}
+                         for k in sorted(env)]}
+
+    # ---- backup / restore ----
+    @app.get("/api/bots/{bot_id}/backup")
+    def backup_bot(bot_id: str, u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        import io as _io
+        buf = _io.BytesIO()
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            base = code_dir(bot_id)
+            for root, dirs, files in os.walk(base):
+                dirs[:] = [d for d in dirs if d != ".packages"]
+                for name in files:
+                    full = os.path.join(root, name)
+                    z.write(full, os.path.relpath(full, base))
+            # manifest only: env VALUES are secrets, never in backup
+            z.writestr("backup-manifest.json", json.dumps({
+                "name": b["name"], "plan_id": b["plan_id"],
+                "env_keys": sorted(read_env(bot_id).keys()),
+                "created_at": iso(now())}))
+        return Response(buf.getvalue(), media_type="application/zip",
+                        headers={"Content-Disposition":
+                                 f'attachment; filename="{bot_id}-backup.zip"'})
+
+    @app.post("/api/bots/{bot_id}/restore")
+    async def restore_bot(bot_id: str, file: UploadFile = File(...),
+                          u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        data = await file.read()
+        if len(data) > cfg.max_upload_mb * 1024 * 1024:
+            raise HTTPException(400, f"File too big, max {cfg.max_upload_mb} MB")
+        tmp = os.path.join(bot_dir(bot_id), "restore-tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp)
+        try:
+            _extract_zip(data, tmp, PLANS[b["plan_id"]]["disk_gb"])
+            manifest = os.path.join(tmp, "backup-manifest.json")
+            if os.path.exists(manifest):
+                os.remove(manifest)
+            _ensure_main(tmp)
+        except HTTPException:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise
+        except Exception as e:
+            shutil.rmtree(tmp, ignore_errors=True)
+            raise HTTPException(400, f"Bad backup zip: {e}")
+        was_running = b["status"] == "running"
+        try:
+            docker.stop(b["container_name"])
+        except Exception:
+            pass
+        shutil.rmtree(code_dir(bot_id), ignore_errors=True)
+        os.rename(tmp, code_dir(bot_id))
+        db.x("UPDATE bots SET status=? WHERE id=?",
+             ("running" if was_running else "stopped", bot_id))
+        try:
+            recreate_container(
+                db.one("SELECT * FROM bots WHERE id=?", (bot_id,)))
+        except Exception as e:
+            raise HTTPException(502, f"Restored but recreate failed: {e}")
+        return {"ok": True,
+                "note": "Code restored. Env vars were not in the backup "
+                        "and stay as they were."}
+
+    # ---- GitHub import (public repo; optional one-time token) ----
+    @app.post("/api/bots/github")
+    def github_import(body: GithubIn, u=Depends(current_user)):
+        plan = PLANS.get(body.plan_id)
+        if not plan or body.plan_id == "trial":
+            raise HTTPException(400, "Unknown plan")
+        m = re.fullmatch(
+            r"https://github\.com/([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+?)"
+            r"(\.git)?/?", body.repo_url.strip())
+        if not m:
+            raise HTTPException(
+                400, "Repo URL must look like "
+                "https://github.com/owner/repo")
+        owner, repo = m.group(1), m.group(2)
+        total = db.one("SELECT COUNT(*) c FROM bots")["c"]
+        if total >= cfg.max_bots:
+            raise HTTPException(503, "Server full, new bots paused")
+        # download first (before charging) so a bad repo costs nothing
+        import httpx as _httpx
+        url = f"{cfg.github_api_base}/repos/{owner}/{repo}/zipball"
+        if body.branch.strip():
+            url += "/" + body.branch.strip()
+        headers = {"Accept": "application/vnd.github+json",
+                   "User-Agent": "bot-hosting-app"}
+        if body.token:
+            headers["Authorization"] = f"Bearer {body.token}"
+        try:
+            with _httpx.Client(transport=gh_transport, timeout=60,
+                               follow_redirects=True) as cl:
+                r = cl.get(url, headers=headers)
+        except Exception:
+            raise HTTPException(502, "Could not reach GitHub")
+        if r.status_code == 404:
+            raise HTTPException(
+                404, "Repo/branch not found. Private repos need a "
+                "GitHub token in the token field (used once, "
+                "never stored).")
+        if r.status_code != 200:
+            raise HTTPException(502, f"GitHub error {r.status_code}")
+        data = r.content
+        if len(data) > cfg.max_upload_mb * 1024 * 1024:
+            raise HTTPException(400, f"Repo too big, max {cfg.max_upload_mb} MB")
+        # payment gate (same as upload)
+        if plan_active(u) and u["plan_id"] in PLANS and \
+                PLANS[u["plan_id"]]["ram_mb"] >= plan["ram_mb"]:
+            expires = u["plan_expires_at"]
+        elif u["balance_bdt"] >= plan["price_bdt"]:
+            bal = debit_if(u["id"], plan["price_bdt"], "bot_plan",
+                           body.plan_id)
+            if bal is None:
+                raise HTTPException(402, "Not enough balance")
+            expires = iso(now() + timedelta(days=plan["days"]))
+            db.x("UPDATE users SET plan_id=?, plan_name=?, "
+                 "plan_expires_at=? WHERE id=?",
+                 (plan["id"], plan["name"], expires, u["id"]))
+            bus.publish(u["id"], "balance_changed",
+                        {"balance": bal, "plan_name": plan["name"]})
+        else:
+            raise HTTPException(
+                402, f"Buy the {plan['name']} plan or add balance first")
+        bot_id = "bot_" + secrets.token_hex(6)
+        os.makedirs(code_dir(bot_id), exist_ok=True)
+        tmp = os.path.join(bot_dir(bot_id), "gh-tmp")
+        os.makedirs(tmp, exist_ok=True)
+        try:
+            _extract_zip(data, tmp, plan["disk_gb"])
+            # zipball wraps everything in one top folder: strip it
+            entries = [e for e in os.listdir(tmp)]
+            src = tmp
+            if len(entries) == 1 and os.path.isdir(
+                    os.path.join(tmp, entries[0])):
+                src = os.path.join(tmp, entries[0])
+            for entry in os.listdir(src):
+                shutil.move(os.path.join(src, entry),
+                            os.path.join(code_dir(bot_id), entry))
+            _ensure_main(code_dir(bot_id))
+        except HTTPException:
+            shutil.rmtree(bot_dir(bot_id), ignore_errors=True)
+            raise
+        except Exception as e:
+            shutil.rmtree(bot_dir(bot_id), ignore_errors=True)
+            raise HTTPException(400, f"Bad repo zip: {e}")
+        shutil.rmtree(tmp, ignore_errors=True)
+        env_vars = {str(k): str(v) for k, v in (body.env or {}).items()
+                    if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", str(k))}
+        env_file = write_env(bot_id, env_vars)
+        container = f"bh-{bot_id}"
+        try:
+            docker.create(container, os.path.abspath(code_dir(bot_id)),
+                          os.path.abspath(env_file), plan)
+        except DockerError as e:
+            shutil.rmtree(bot_dir(bot_id), ignore_errors=True)
+            raise HTTPException(502, f"Container create failed: {e}")
+        db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
+             "container_name,env_json,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+             (bot_id, u["id"], body.name.strip()[:60] or repo,
+              body.plan_id, "stopped", container,
+              json.dumps({k: "***" for k in env_vars}), expires))
+        b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        return {"bot": bot_json(b)}
+
+
+    # ---- admin ----
+    def admin(x_admin_token: str = Header(default="")):
+        if not cfg.admin_token or not hmac.compare_digest(
+                x_admin_token, cfg.admin_token):
+            raise HTTPException(401, "Admin token required")
+
+    @app.get("/api/admin/users", dependencies=[Depends(admin)])
+    def admin_users():
+        return {"users": [dict(r) | {"password_hash": "***"} for r in
+                          db.q("SELECT * FROM users ORDER BY id DESC")]}
+
+    @app.get("/api/admin/bots", dependencies=[Depends(admin)])
+    def admin_bots():
+        return {"bots": [bot_json(b) for b in
+                         db.q("SELECT * FROM bots ORDER BY created_at DESC")]}
+
+    @app.get("/api/admin/orders", dependencies=[Depends(admin)])
+    def admin_orders():
+        return {"orders": [dict(r) for r in db.q(
+            "SELECT * FROM orders ORDER BY created_at DESC LIMIT 200")]}
+
+    @app.post("/api/admin/bots/{bot_id}/suspend",
+              dependencies=[Depends(admin)])
+    def admin_suspend(bot_id: str):
+        b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        if not b:
+            raise HTTPException(404, "Bot not found")
+        try:
+            docker.stop(b["container_name"])
+        except DockerError:
+            pass
+        db.x("UPDATE bots SET status='suspended' WHERE id=?", (bot_id,))
+        bus.publish(b["user_id"], "bot_status",
+                    {"bot_id": bot_id, "status": "suspended",
+                     "action": "suspend"})
+        return {"ok": True}
+
+    @app.post("/api/admin/bots/{bot_id}/unsuspend",
+              dependencies=[Depends(admin)])
+    def admin_unsuspend(bot_id: str):
+        b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        cur = db.x("UPDATE bots SET status='stopped' WHERE id=? AND "
+                   "status='suspended'", (bot_id,))
+        if b and cur.rowcount == 1:
+            bus.publish(b["user_id"], "bot_status",
+                        {"bot_id": bot_id, "status": "stopped",
+                         "action": "unsuspend"})
+        return {"ok": True}
+
+    @app.post("/api/admin/coupons", dependencies=[Depends(admin)])
+    def admin_create_coupon(body: CouponIn):
+        code = body.code.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9_-]{3,32}", code):
+            raise HTTPException(400, "Coupon code: 3-32 chars A-Z 0-9 - _")
+        if body.kind not in ("percent", "flat"):
+            raise HTTPException(400, "kind must be percent or flat")
+        if body.value <= 0 or (body.kind == "percent" and body.value > 100):
+            raise HTTPException(400, "Invalid coupon value")
+        db.x("INSERT INTO coupons(code,kind,value,expires_at,max_uses) "
+             "VALUES(?,?,?,?,?) ON CONFLICT(code) DO UPDATE SET "
+             "kind=excluded.kind, value=excluded.value, "
+             "expires_at=excluded.expires_at, max_uses=excluded.max_uses, "
+             "active=1",
+             (code, body.kind, body.value, body.expires_at, body.max_uses))
+        return {"ok": True, "code": code}
+
+    @app.get("/api/admin/coupons", dependencies=[Depends(admin)])
+    def admin_coupons():
+        return {"coupons": [dict(r) for r in db.q(
+            "SELECT * FROM coupons ORDER BY created_at DESC")]}
+
+    @app.post("/api/admin/coupons/{code}/deactivate",
+              dependencies=[Depends(admin)])
+    def admin_deactivate_coupon(code: str):
+        cur = db.x("UPDATE coupons SET active=0 WHERE code=?",
+                   (code.upper(),))
+        if cur.rowcount != 1:
+            raise HTTPException(404, "Coupon not found")
+        return {"ok": True}
+
+    @app.post("/api/admin/announcement", dependencies=[Depends(admin)])
+    def admin_set_announcement(body: AnnouncementIn):
+        db.x("UPDATE announcements SET active=0")
+        cur = db.x("INSERT INTO announcements(title,body) VALUES(?,?)",
+                   (body.title.strip()[:120], body.body.strip()[:1000]))
+        return {"ok": True, "id": cur.lastrowid}
+
+    @app.delete("/api/admin/announcement", dependencies=[Depends(admin)])
+    def admin_clear_announcement():
+        db.x("UPDATE announcements SET active=0")
+        return {"ok": True}
+
+    @app.get("/api/admin/tickets", dependencies=[Depends(admin)])
+    def admin_tickets():
+        rows = db.q("SELECT t.*, u.email FROM tickets t JOIN users u "
+                    "ON u.id=t.user_id ORDER BY t.updated_at DESC LIMIT 200")
+        return {"tickets": [dict(r) for r in rows]}
+
+    @app.post("/api/admin/tickets/{ticket_id}/reply",
+              dependencies=[Depends(admin)])
+    def admin_reply_ticket(ticket_id: int, body: ReplyIn):
+        t = db.one("SELECT * FROM tickets WHERE id=?", (ticket_id,))
+        if not t:
+            raise HTTPException(404, "Ticket not found")
+        db.x("INSERT INTO ticket_messages(ticket_id,sender,body) "
+             "VALUES(?,'admin',?)", (ticket_id, body.body.strip()[:4000]))
+        db.x("UPDATE tickets SET status='answered', updated_at=? WHERE id=?",
+             (iso(now()), ticket_id))
+        bus.publish(t["user_id"], "ticket_reply",
+                    {"ticket_id": ticket_id, "status": "answered"})
+        telegram_notify(t["user_id"],
+                        f"Support replied to ticket #{ticket_id}.")
+        return {"ok": True}
+
+    @app.post("/api/admin/tickets/{ticket_id}/close",
+              dependencies=[Depends(admin)])
+    def admin_close_ticket(ticket_id: int):
+        cur = db.x("UPDATE tickets SET status='closed', updated_at=? "
+                   "WHERE id=?", (iso(now()), ticket_id))
+        if cur.rowcount != 1:
+            raise HTTPException(404, "Ticket not found")
+        return {"ok": True}
+
+    @app.post("/api/admin/settings", dependencies=[Depends(admin)])
+    def admin_settings(body: SettingsIn):
+        db.x("INSERT INTO settings(key,value) VALUES('trial_enabled',?) "
+             "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+             ("1" if body.trial_enabled else "0",))
+        return {"ok": True, "trial_enabled": body.trial_enabled}
+
+
+    # ---- app update system ----
+    class AppUpdateIn(BaseModel):
+        version_name: str
+        version_code: int
+        apk_url: str
+        changelog: str = ""
+        force_update: bool = False
+        min_supported_code: int = 0
+
+    @app.get("/api/app/update")
+    def app_update():
+        """Public (app checks before login). No fake update: if the
+        admin never published, published=false and app stays quiet."""
+        code = get_setting("app_version_code")
+        if not code:
+            return {"published": False, "version_name": None,
+                    "version_code": None, "apk_url": None,
+                    "changelog": "", "force_update": False,
+                    "min_supported_code": 0}
+        return {"published": True,
+                "version_name": get_setting("app_version_name", ""),
+                "version_code": int(code),
+                "apk_url": get_setting("app_apk_url", ""),
+                "changelog": get_setting("app_changelog", ""),
+                "force_update": get_setting("app_force_update") == "1",
+                "min_supported_code": int(
+                    get_setting("app_min_supported_code", "0") or 0)}
+
+    @app.post("/api/admin/app/update", dependencies=[Depends(admin)])
+    def admin_publish_update(body: AppUpdateIn):
+        if body.version_code <= 0:
+            raise HTTPException(400, "version_code must be positive")
+        if not body.apk_url.startswith("https://"):
+            raise HTTPException(400, "apk_url must be an https link")
+        if not body.version_name.strip():
+            raise HTTPException(400, "version_name needed")
+        values = {
+            "app_version_name": body.version_name.strip(),
+            "app_version_code": str(body.version_code),
+            "app_apk_url": body.apk_url.strip(),
+            "app_changelog": body.changelog.strip()[:2000],
+            "app_force_update": "1" if body.force_update else "0",
+            "app_min_supported_code": str(max(0, body.min_supported_code)),
+        }
+        for k, v in values.items():
+            db.x("INSERT INTO settings(key,value) VALUES(?,?) "
+                 "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                 (k, v))
+        return {"ok": True, "published": True,
+                "version_name": values["app_version_name"],
+                "version_code": body.version_code}
+
+    @app.delete("/api/admin/app/update", dependencies=[Depends(admin)])
+    def admin_unpublish_update():
+        db.x("DELETE FROM settings WHERE key LIKE 'app_%'")
+        return {"ok": True, "published": False}
+
+
+    # ---- maintenance worker ----
+    # Every expiry_check_seconds: expiry+grace stop, auto-renew from
+    # wallet, 3d/1d reminders, scheduled daily restarts (UTC HH:MM),
+    # crash detection with auto-restart limit, usage sampling.
+    def run_maintenance():
+        t = now()
+        # auto-renew (before expiry stop so renewed bots keep running)
+        for u in db.q("SELECT * FROM users WHERE auto_renew=1 AND "
+                      "plan_expires_at IS NOT NULL AND plan_expires_at<=?",
+                      (iso(t + timedelta(hours=1)),)):
+            target_id = u["pending_plan_id"] or u["plan_id"]
+            plan = PLANS.get(target_id or "")
+            if not plan or target_id == "trial":
+                continue
+            bal = debit_if(u["id"], plan["price_bdt"], "auto_renew",
+                           target_id)
+            if bal is None:
+                bus.publish(u["id"], "auto_renew_failed",
+                            {"plan_name": plan["name"],
+                             "amount": plan["price_bdt"]})
+                telegram_notify(
+                    u["id"], "Auto-renew failed: not enough wallet "
+                    f"balance for {plan['name']} (BDT {plan['price_bdt']}).")
+                # push expiry check out: mark reminded via plan_expires
+                db.x("UPDATE users SET auto_renew=0 WHERE id=?", (u["id"],))
+                continue
+            expires = extend_expiry(u["plan_expires_at"], plan["days"])
+            db.x("UPDATE users SET plan_id=?, plan_name=?, "
+                 "plan_expires_at=?, pending_plan_id=NULL WHERE id=?",
+                 (plan["id"], plan["name"], expires, u["id"]))
+            db.x("UPDATE bots SET expires_at=?, plan_id=? WHERE user_id=? "
+                 "AND plan_id IN (?,?)",
+                 (expires, target_id, u["id"], u["plan_id"], target_id))
+            order_id = "ord_" + secrets.token_hex(8)
+            db.x("INSERT INTO orders(id,user_id,purpose,plan_id,amount_bdt,"
+                 "status,paid_at) VALUES(?,?,?,?,?,'paid',?)",
+                 (order_id, u["id"], "renew", target_id,
+                  plan["price_bdt"], iso(t)))
+            referral_commission(db.one(
+                "SELECT * FROM orders WHERE id=?", (order_id,)))
+            bus.publish(u["id"], "balance_changed",
+                        {"balance": bal, "plan_name": plan["name"],
+                         "reason": "auto_renew"})
+            telegram_notify(u["id"],
+                            f"Auto-renewed {plan['name']} plan. "
+                            f"New expiry {expires} UTC.")
+        # expiry reminders (3 days / 1 day before plan expiry)
+        for u in db.q("SELECT * FROM users WHERE plan_expires_at IS NOT NULL"):
+            exp = parse_dt(u["plan_expires_at"])
+            if not exp or exp <= t:
+                continue
+            days_left = (exp - t).total_seconds() / 86400
+            for kind, threshold in (("expiry_3d", 3), ("expiry_1d", 1)):
+                if days_left <= threshold:
+                    cur = db.x(
+                        "INSERT OR IGNORE INTO reminders(user_id,bot_id,"
+                        "kind,for_expiry) VALUES(?,'',?,?)",
+                        (u["id"], kind, u["plan_expires_at"]))
+                    if cur.rowcount == 1:
+                        bus.publish(u["id"], "expiry_reminder",
+                                    {"kind": kind,
+                                     "expires_at": u["plan_expires_at"],
+                                     "plan_name": u["plan_name"]})
+                        telegram_notify(
+                            u["id"], f"Your {u['plan_name']} plan expires "
+                            f"on {u['plan_expires_at']} UTC. Renew to "
+                            "keep bots running.")
+        # scheduled daily restarts (UTC)
+        hhmm = t.strftime("%H:%M")
+        today = t.strftime("%Y-%m-%d")
+        for b in db.q("SELECT * FROM bots WHERE status='running' AND "
+                      "restart_schedule=? AND "
+                      "(last_scheduled_restart IS NULL OR "
+                      "last_scheduled_restart<>?)", (hhmm, today)):
+            db.x("UPDATE bots SET last_scheduled_restart=? WHERE id=?",
+                 (today, b["id"]))
+            try:
+                docker.restart(b["container_name"])
+                db.x("UPDATE bots SET started_at=? WHERE id=?",
+                     (iso(t), b["id"]))
+                bus.publish(b["user_id"], "bot_status",
+                            {"bot_id": b["id"], "status": "running",
+                             "action": "scheduled_restart"})
+            except DockerError:
+                pass
+        # crash detection + auto-restart limit
+        for b in db.q("SELECT * FROM bots WHERE status IN "
+                      "('running','crashed') AND crash_stopped=0"):
+            state, code = docker.state(b["container_name"])
+            if state != "exited":
+                continue
+            if code == 0:
+                db.x("UPDATE bots SET status='stopped' WHERE id=?",
+                     (b["id"],))
+                continue
+            window_start = parse_dt(b["restart_window_start"])
+            count = b["restart_count"]
+            if not window_start or (t - window_start).total_seconds() \
+                    > cfg.crash_window_seconds:
+                count, window_start = 0, t
+            if b["auto_restart"] and count < cfg.crash_max_restarts:
+                try:
+                    docker.start(b["container_name"])
+                    db.x("UPDATE bots SET status='running', started_at=?, "
+                         "restart_count=?, restart_window_start=?, "
+                         "last_crash_at=? WHERE id=?",
+                         (iso(t), count + 1, iso(window_start), iso(t),
+                          b["id"]))
+                    bus.publish(b["user_id"], "bot_crashed",
+                                {"bot_id": b["id"], "status": "running",
+                                 "exit_code": code,
+                                 "restart_count": count + 1,
+                                 "auto_restarted": True})
+                    telegram_notify(
+                        b["user_id"], f"Bot '{b['name']}' crashed "
+                        f"(exit {code}), auto-restarted "
+                        f"({count + 1}/{cfg.crash_max_restarts}).")
+                    continue
+                except DockerError:
+                    pass
+            db.x("UPDATE bots SET status='crashed', crash_stopped=1, "
+                 "restart_count=?, restart_window_start=?, last_crash_at=? "
+                 "WHERE id=?", (count, iso(window_start), iso(t), b["id"]))
+            bus.publish(b["user_id"], "bot_crashed",
+                        {"bot_id": b["id"], "status": "crashed",
+                         "exit_code": code, "restart_count": count,
+                         "auto_restarted": False})
+            telegram_notify(
+                b["user_id"], f"Bot '{b['name']}' crashed (exit {code}) "
+                "and auto-restart limit reached. Check logs in the app.")
+        # expiry stop after grace period
+        for b in db.q("SELECT * FROM bots WHERE status='running' AND "
+                      "expires_at IS NOT NULL"):
+            exp = parse_dt(b["expires_at"])
+            if exp and exp + timedelta(days=cfg.grace_days) <= t:
+                try:
+                    docker.stop(b["container_name"])
+                except DockerError:
+                    pass
+                db.x("UPDATE bots SET status='stopped' WHERE id=?",
+                     (b["id"],))
+                bus.publish(b["user_id"], "bot_expired",
+                            {"bot_id": b["id"], "status": "stopped"})
+                bus.publish(b["user_id"], "bot_status",
+                            {"bot_id": b["id"], "status": "stopped",
+                             "action": "expired"})
+                telegram_notify(
+                    b["user_id"], f"Bot '{b['name']}' stopped: plan "
+                    "expired (grace period over). Renew to start again.")
+        # usage sampling + prune older than 7 days
+        last = getattr(run_maintenance, "_last_sample", None)
+        if last is None or (t - last).total_seconds() \
+                >= cfg.usage_sample_seconds:
+            run_maintenance._last_sample = t
+            for b in db.q("SELECT * FROM bots WHERE status='running'"):
+                ram, cpu = docker.stats(b["container_name"])
+                db.x("INSERT INTO usage_samples(bot_id,ram_mb,cpu_percent) "
+                     "VALUES(?,?,?)", (b["id"], int(ram), float(cpu)))
+            db.x("DELETE FROM usage_samples WHERE created_at<?",
+                 (iso(t - timedelta(days=7)),))
+
+    app.state.run_maintenance = run_maintenance
+
+    async def expiry_worker():
+        while True:
+            await asyncio.sleep(cfg.expiry_check_seconds)
+            try:
+                await asyncio.to_thread(run_maintenance)
+                await asyncio.to_thread(telegram_poll_once)
+            except Exception:
+                pass
+
+    @app.on_event("startup")
+    async def startup():
+        if cfg.jwt_secret == "dev-only-change-me":
+            print("WARNING: JWT_SECRET not set, using dev secret")
+        app.state.worker = asyncio.create_task(expiry_worker())
+
+    return app
+
+
+def _extract_zip(data, code_dir, disk_gb):
+    import io
+    max_total = min(disk_gb * 1024, 200) * 1024 * 1024
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        total = 0
+        for info in z.infolist():
+            name = info.filename.replace("\\", "/")
+            if name.startswith("/") or ".." in name.split("/"):
+                raise HTTPException(400, "Zip contains unsafe path")
+            total += info.file_size
+            if total > max_total:
+                raise HTTPException(400, "Zip too large when extracted")
+        for info in z.infolist():
+            name = info.filename.replace("\\", "/")
+            if name.endswith("/"):
+                continue
+            dest = os.path.join(code_dir, name)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with z.open(info) as src, open(dest, "wb") as out:
+                out.write(src.read())
+
+
+def _ensure_main(code_dir):
+    if os.path.exists(os.path.join(code_dir, "main.py")):
+        return
+    pys = []
+    for root, dirs, files in os.walk(code_dir):
+        if ".packages" in root:
+            continue
+        for f in files:
+            if f.endswith(".py"):
+                pys.append(os.path.join(root, f))
+    if len(pys) == 1:
+        os.rename(pys[0], os.path.join(code_dir, "main.py"))
+    elif not pys:
+        raise HTTPException(400, "Zip has no .py file / main.py")
+    else:
+        raise HTTPException(
+            400, "Zip must contain main.py as the entry file")
+
+
+app = create_app()

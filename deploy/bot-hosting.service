@@ -1,0 +1,13 @@
+[Unit]
+Description=Bot Hosting Backend
+After=network.target docker.service
+
+[Service]
+WorkingDirectory=/opt/bot-hosting/backend
+EnvironmentFile=/opt/bot-hosting/backend/.env
+ExecStart=/opt/bot-hosting/venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8787
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target

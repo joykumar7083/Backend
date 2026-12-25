@@ -1,0 +1,132 @@
+import os
+import sqlite3
+import threading
+
+_lock = threading.Lock()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS users(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL, email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  balance_bdt INTEGER NOT NULL DEFAULT 0,
+  plan_id TEXT, plan_name TEXT NOT NULL DEFAULT 'No plan',
+  plan_expires_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS orders(
+  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+  purpose TEXT NOT NULL, plan_id TEXT, amount_bdt INTEGER NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending', payment_url TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')), paid_at TEXT);
+CREATE TABLE IF NOT EXISTS bots(
+  id TEXT PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id),
+  name TEXT NOT NULL, plan_id TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'stopped',
+  container_name TEXT, env_json TEXT NOT NULL DEFAULT '{}',
+  expires_at TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  started_at TEXT);
+CREATE TABLE IF NOT EXISTS transactions(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+  amount_bdt INTEGER NOT NULL, reason TEXT NOT NULL, ref TEXT,
+  balance_after INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS coupons(
+  code TEXT PRIMARY KEY, kind TEXT NOT NULL, value INTEGER NOT NULL,
+  expires_at TEXT, max_uses INTEGER NOT NULL DEFAULT 0,
+  used_count INTEGER NOT NULL DEFAULT 0, active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS coupon_uses(
+  coupon_code TEXT NOT NULL, user_id INTEGER NOT NULL, order_id TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(coupon_code, order_id));
+CREATE TABLE IF NOT EXISTS referral_earnings(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, referrer_id INTEGER NOT NULL,
+  referee_id INTEGER NOT NULL, order_id TEXT NOT NULL UNIQUE,
+  amount_bdt INTEGER NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS tickets(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+  subject TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS ticket_messages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, ticket_id INTEGER NOT NULL,
+  sender TEXT NOT NULL, body TEXT NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS announcements(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL, body TEXT NOT NULL,
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS usage_samples(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, bot_id TEXT NOT NULL,
+  ram_mb INTEGER NOT NULL, cpu_percent REAL NOT NULL,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS reminders(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER NOT NULL,
+  bot_id TEXT, kind TEXT NOT NULL, for_expiry TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  UNIQUE(user_id, bot_id, kind, for_expiry));
+CREATE TABLE IF NOT EXISTS sessions(
+  jti TEXT PRIMARY KEY, user_id INTEGER NOT NULL, device TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  last_seen TEXT, revoked INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS webhook_events(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, tx_id TEXT, raw TEXT,
+  result TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+"""
+
+
+class DB:
+    def __init__(self, path):
+        if path != ":memory:":
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+        self.conn = sqlite3.connect(path, check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        with _lock:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA foreign_keys=ON")
+            self.conn.executescript(SCHEMA)
+            # Safe migrations: add columns to pre-existing tables.
+            adds = {
+                "users": [("referral_code", "TEXT"),
+                          ("referred_by", "INTEGER"),
+                          ("auto_renew", "INTEGER NOT NULL DEFAULT 0"),
+                          ("trial_used", "INTEGER NOT NULL DEFAULT 0"),
+                          ("pending_plan_id", "TEXT"),
+                          ("telegram_chat_id", "TEXT"),
+                          ("telegram_link_code", "TEXT"),
+                          ("token_version", "INTEGER NOT NULL DEFAULT 0")],
+                "orders": [("coupon_code", "TEXT"),
+                           ("discount_bdt", "INTEGER NOT NULL DEFAULT 0"),
+                           ("meta_json", "TEXT NOT NULL DEFAULT '{}'")],
+                "bots": [("restart_schedule", "TEXT"),
+                         ("last_scheduled_restart", "TEXT"),
+                         ("auto_restart", "INTEGER NOT NULL DEFAULT 1"),
+                         ("restart_count", "INTEGER NOT NULL DEFAULT 0"),
+                         ("restart_window_start", "TEXT"),
+                         ("crash_stopped", "INTEGER NOT NULL DEFAULT 0"),
+                         ("last_crash_at", "TEXT")],
+            }
+            for table, cols in adds.items():
+                have = {r[1] for r in self.conn.execute(
+                    f"PRAGMA table_info({table})")}
+                for name, decl in cols:
+                    if name not in have:
+                        self.conn.execute(
+                            f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+            self.conn.commit()
+
+    def q(self, sql, args=()):
+        with _lock:
+            return self.conn.execute(sql, args).fetchall()
+
+    def one(self, sql, args=()):
+        rows = self.q(sql, args)
+        return rows[0] if rows else None
+
+    def x(self, sql, args=()):
+        """Execute + commit, return cursor (rowcount matters for atomic updates)."""
+        with _lock:
+            cur = self.conn.execute(sql, args)
+            self.conn.commit()
+            return cur

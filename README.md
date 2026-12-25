@@ -1,0 +1,231 @@
+# Bot Hosting Backend
+
+FastAPI + SQLite (WAL) + Docker CLI. Implements the contract in
+`../README.md` exactly as the Flutter app expects
+(`{token,user}`, `{bots:[...]}`, `{bot:{...}}`,
+`{order_id,payment_url,amount,status}`, `{logs}`, `{message}` errors).
+
+## What it does
+
+- Auth: register/login, PBKDF2 password hashing, JWT (7 days),
+  login rate-limit (10 tries / 10 min per IP+email).
+- Plans (backend sets price, app amount ignored for plans):
+  Starter 256MB/0.5CPU BDT150, Pro 512MB/1CPU BDT250,
+  Plus 1GB/2CPU BDT450, 30 days. Plan is account-level: an active
+  plan covers bot uploads of that tier or smaller until expiry;
+  otherwise upload deducts the plan price from wallet balance.
+- Orders: wallet top-up BDT 10-50,000 or plan purchase. Backend
+  creates the SupportKori payment (creator username + webhook
+  secret from env only, never in app/repo/chat), stores the order
+  `pending` first, returns `payment_url` for the in-app WebView.
+- Webhook `POST /api/webhooks/supportkori`: verifies
+  `X-SupportKori-Signature` = `sha256=` HMAC-SHA256(raw body,
+  secret), matches amount + `message`/`tx_id` to the stored order,
+  credits balance/activates plan with an atomic
+  `UPDATE ... WHERE status='pending'` — duplicate webhooks cannot
+  double-credit. Redirect alone never credits. Pending orders
+  expire after `ORDER_EXPIRE_MINUTES` (default 120).
+- Bots: `.py`/`.zip` upload (default max 20MB, zip-slip and
+  absolute paths rejected, extracted-size cap, `main.py` entry or
+  single `.py` renamed), env vars in a `chmod 600` env file
+  (values stripped from returned logs), one Docker container per
+  bot named `bh-bot_*` on its own `bh-bots` network (ICC off):
+  `--memory`/`--memory-swap` = plan RAM, `--cpus`, `--pids-limit
+  128`, `--read-only` rootfs + tmpfs `/tmp`, `--cap-drop ALL`,
+  `no-new-privileges`, restart `unless-stopped`, log rotation
+  5MB x2. `requirements.txt` is pip-installed into
+  `/app/.packages` on container start. Start/stop/restart/logs/
+  status/stats, owner-only. Expiry worker stops expired bots.
+- Capacity guard for the shared VPS: `BOT_RAM_BUDGET_MB`
+  (default 2560) caps total RAM of *running* bots and `MAX_BOTS`
+  (default 20) caps bot count, so the partner's existing
+  Pterodactyl containers keep their resources. The backend only
+  ever touches containers named `bh-bot_*`; it never lists, stops
+  or removes anything else.
+- Realtime WebSockets (JWT via `Authorization` header or
+  `?token=`; close 4401 auth / 4404 not-owner):
+  `GET /api/ws/events` pushes `{type,data,ts}` —
+  `order_paid`/`order_failed`/`balance_changed` from the webhook
+  credit path (duplicate webhooks emit nothing), `bot_status`
+  on start/stop/restart/suspend/unsuspend/upload, `bot_crashed`
+  when a running container is found exited, `bot_expired` from
+  the expiry worker. `GET /api/ws/bots/{id}/logs` streams
+  `docker logs -f --tail 50` line by line (env values stripped);
+  disconnect kills the log subprocess. Server pings every 20s.
+  Pub/sub is **in-process** (`app/realtime.py`): keep ONE uvicorn
+  worker (the systemd unit does); multi-worker/instance needs
+  Redis pub/sub. Events are fire-and-forget — DB + webhook stay
+  the source of truth and the app re-syncs via REST/polling.
+  App-closed notifications need FCM later; not implemented.
+- Admin (header `X-Admin-Token`, env `ADMIN_TOKEN`):
+  `GET /api/admin/users|bots|orders`,
+  `POST /api/admin/bots/{id}/suspend|unsuspend`.
+
+## 24 features + app update (added 2026-12-25)
+
+Backend API + Flutter UI for all of these; owner-only checks
+everywhere, money in whole BDT with a transaction ledger for every
+balance change:
+
+1. Renew (wallet or gateway payment, extends expiry) + auto-renew
+   toggle (worker charges wallet before expiry, turns itself off
+   if balance is insufficient)
+2. File rename / edit (512KB text) / delete / download
+3. Bulk select: bots start/stop/restart/delete/renew; files
+   bulk delete + bulk download zip
+4. Upgrade prorated by remaining days (ceil, whole BDT; expiry
+   unchanged, container recreated with new limits); downgrade is
+   free and applies at next renewal (no mid-cycle refund)
+5. File manager: folders, search, multi-file upload, create folder
+   (path traversal + `.packages` protected)
+6. Env editor: values always masked in API, `***` = keep existing,
+   save recreates container
+7. Backup zip download (code + manifest, env secrets excluded) +
+   restore (validated, env untouched)
+8. Clone bot (shares original expiry, no extra charge)
+9. Transfer bot by email/unique username with confirm
+10. Scheduled daily restart per bot (HH:MM **UTC**, worker)
+11. RAM/CPU usage history (worker samples running bots every
+    `USAGE_SAMPLE_SECONDS`, 7-day retention, chart in app)
+12. Crash detection + auto-restart limit (`CRASH_MAX_RESTARTS`
+    per `CRASH_WINDOW_SECONDS`, then stays crashed + event +
+    Telegram; manual start resets the counter)
+13. Log search/filter, download, clear (real clear truncates the
+    docker json log file - backend needs root/write access to
+    docker's log dir, otherwise the API returns a clear 502)
+14. Coupons (admin create percent/flat, expiry, max uses; applied
+    at plan/renew/upgrade/topup orders; 100% coupon fulfills with
+    no gateway round-trip; use recorded once per paid order)
+15. Referral (code per user, register with code, commission
+    `REFERRAL_PERCENT` default 10% of plan/renew/upgrade payments
+    credited to referrer wallet, once per order, history in app)
+16. Invoices list + downloadable text receipt per order
+17. Wallet transaction history (signed amount, reason, ref,
+    balance after)
+18. Support tickets (user create/reply/close, admin list/reply/
+    close via API; no admin UI)
+19. Announcement banner (admin set/clear, app shows + dismiss)
+20. Expiry reminders at 3d/1d (event + Telegram, recorded once
+    per expiry) + grace period `GRACE_DAYS` default 2 (bot keeps
+    running and can start during grace, stops after)
+21. Free trial (once per user, 1 day, 128MB, admin toggle via
+    `POST /api/admin/settings` or `TRIAL_ENABLED`)
+22. Telegram notifications (link code flow: app shows code, user
+    sends `/start CODE` to the bot, backend polls getUpdates;
+    sends only if `TELEGRAM_BOT_TOKEN` set, otherwise the app
+    shows a clear not-configured state; crash/payment/expiry)
+23. Change password (revokes other sessions, returns fresh
+    token) + sessions list / revoke one / revoke others
+    (jti session table + token version)
+24. GitHub import (public repo zipball, top folder stripped,
+    validated before charging; private repo needs a one-time
+    token field - used for the download only, never stored/logged)
+
+App update system: `GET /api/app/update` (public) returns
+`published, version_name, version_code, apk_url, changelog,
+force_update, min_supported_code`; admin publishes with
+`POST /api/admin/app/update` (https apk_url only) and unpublishes
+with `DELETE`. Nothing published = `published:false`, app shows
+nothing (no fake update). App checks on launch + Settings
+"Check for update", compares installed build number
+(package_info_plus), shows changelog dialog, downloads APK with
+progress to app storage and opens the installer
+(REQUEST_INSTALL_PACKAGES; Android still asks the user to allow
+installs). Force update (flag, or installed code below
+min_supported_code) blocks with a non-dismissible dialog and
+re-prompts after a cancelled/failed download. Same/older version
+= "up to date" on manual check. NOTE: update installs over the
+old app only if both APKs share the same signing key - set a
+fixed release keystore before the first public APK.
+
+## Honest limits / uncertainty
+
+- SupportKori `/api/payment/create` is their **internal**
+  profile-page endpoint, not a documented public API. It can
+  change or be blocked; the response URL is parsed defensively
+  (`payment_url`/`checkout_url`/`url`/nested variants) and a
+  missing URL fails the order with 502 instead of faking success.
+  Only use your OWN creator username. SupportKori fee 5%,
+  withdraw minimum BDT 500.
+- Bot containers have normal internet egress (Telegram needs it).
+  Blocking cloud-metadata/private ranges is **not implemented**:
+  doing it via `DOCKER-USER` iptables on this shared VPS would
+  affect the partner's panel containers too, so it needs the
+  partner's agreement and testing first. Do not claim otherwise.
+- Disk quota per bot is checked at upload/extract time, not
+  hard-enforced at runtime (Docker has no simple per-container
+  disk quota on overlay2 without xfs pquota). Log size is capped.
+- SQLite is fine for MVP scale; move to Postgres before scaling.
+- Shared-root trust risk remains: the other root holder can read
+  bot files/env/tokens. Start/test here, own VPS before scaling.
+
+## Run locally / tests
+
+```bash
+python3 -m venv venv && venv/bin/pip install -r requirements.txt pytest
+DOCKER_MODE=fake venv/bin/uvicorn app.main:app --host 127.0.0.1 --port 8787
+venv/bin/python -m pytest tests -q   # 21 tests: fake Docker/SupportKori/Telegram/GitHub HTTP
+```
+
+## Deploy on the shared VPS (only with partner permission)
+
+Current box: 7.6GiB RAM (4.9 available), 6 cores, 124G disk free,
+13 existing Pterodactyl containers — do not touch them, Wings,
+or their ports. Default bot RAM budget 2560MB leaves headroom;
+raise it only if the partner agrees on your share.
+
+1. Confirm partner permission to host/sell customer code + your
+   RAM/disk/port share. Back up first.
+2. Check a free port: `ss -tlnp` (backend default 127.0.0.1:8787,
+   localhost only — never expose it directly).
+3. Install: clone the backend repo
+   (`git clone https://github.com/joykumar7083/Backend.git
+   /opt/bot-hosting/backend`) or copy this folder there,
+   `python3 -m venv /opt/bot-hosting/venv`,
+   `venv/bin/pip install -r requirements.txt`.
+4. `cp .env.example .env`, fill real values **on the server only**
+   (JWT secret, admin token, SupportKori creator + webhook
+   secret), `chmod 600 .env`.
+5. systemd: copy `deploy/bot-hosting.service` to
+   `/etc/systemd/system/`, `systemctl daemon-reload`,
+   `systemctl enable --now bot-hosting`,
+   check `curl http://127.0.0.1:8787/health`.
+6. HTTPS: point your own subdomain at the VPS and reverse-proxy
+   to 127.0.0.1:8787 (see `deploy/Caddyfile.example`; if 80/443
+   are the partner panel's, agree a setup with them first — do
+   not hijack their proxy/domain). The proxy must pass WebSocket
+   Upgrade headers for live logs/events: Caddy `reverse_proxy`
+   does this automatically; nginx needs `proxy_http_version 1.1;`
+   plus `proxy_set_header Upgrade $http_upgrade;` and
+   `proxy_set_header Connection "upgrade";`. Note the app sends
+   its JWT as `?token=` on WS connects, which can appear in proxy
+   access logs — WSS only, and consider disabling query-string
+   logging for `/api/ws/*`.
+7. SupportKori dashboard -> Integrations -> Webhooks: URL
+   `https://api.yourdomain.com/api/webhooks/supportkori`,
+   event `support.created`; copy the signing secret into `.env`.
+8. App: Settings -> Backend API base URL = `https://api.yourdomain.com`.
+9. Smoke test with a small real payment + a test bot before
+   taking customers. Back up `data/` (SQLite + bot files) daily,
+   e.g. cron `sqlite3 data/backend.db ".backup ..."` + tar of
+   `data/bots`, stored off-box.
+
+## Publish an app update (admin)
+
+Host the new APK somewhere https (your domain / GitHub Release),
+then tell the backend - the app picks it up on next launch:
+
+```bash
+curl -X POST https://api.yourdomain.com/api/admin/app/update \
+  -H "X-Admin-Token: $ADMIN_TOKEN" -H "Content-Type: application/json" \
+  -d '{"version_name":"1.1.0","version_code":2,
+       "apk_url":"https://yourdomain.com/app-1.1.0.apk",
+       "changelog":"- Renew/upgrade\n- File manager",
+       "force_update":false,"min_supported_code":1}'
+# unpublish: curl -X DELETE .../api/admin/app/update -H "X-Admin-Token: ..."
+```
+
+`version_code` must be higher than the installed build number
+(pubspec `version: x.y.z+CODE`). Force update only for breaking
+changes; every APK must use the same release signing key or
+Android refuses to install it over the old version.

@@ -1,0 +1,10 @@
+services:
+  backend:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "127.0.0.1:8787:8787"   # localhost only; HTTPS via reverse proxy
+    volumes:
+      - ./data:/srv/data
+      # - /var/run/docker.sock:/var/run/docker.sock  # only on YOUR OWN VPS, see Dockerfile note

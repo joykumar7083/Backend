@@ -1,0 +1,53 @@
+import os
+from dataclasses import dataclass
+
+
+def _int(name, default):
+    try:
+        return int(os.environ.get(name, default))
+    except ValueError:
+        return default
+
+
+@dataclass
+class Config:
+    db_path: str = os.environ.get("DB_PATH", "data/backend.db")
+    data_dir: str = os.environ.get("DATA_DIR", "data")
+    jwt_secret: str = os.environ.get("JWT_SECRET", "dev-only-change-me")
+    jwt_expire_days: int = _int("JWT_EXPIRE_DAYS", 7)
+    admin_token: str = os.environ.get("ADMIN_TOKEN", "")
+    supportkori_creator: str = os.environ.get("SUPPORTKORI_CREATOR_USERNAME", "")
+    supportkori_webhook_secret: str = os.environ.get("SUPPORTKORI_WEBHOOK_SECRET", "")
+    supportkori_create_url: str = os.environ.get(
+        "SUPPORTKORI_CREATE_URL", "https://www.supportkori.com/api/payment/create")
+    docker_mode: str = os.environ.get("DOCKER_MODE", "real")  # real | fake
+    docker_image: str = os.environ.get("BOT_DOCKER_IMAGE", "python:3.12-slim")
+    docker_network: str = os.environ.get("BOT_DOCKER_NETWORK", "bh-bots")
+    bot_ram_budget_mb: int = _int("BOT_RAM_BUDGET_MB", 2560)
+    max_bots: int = _int("MAX_BOTS", 20)
+    max_upload_mb: int = _int("MAX_UPLOAD_MB", 20)
+    order_expire_minutes: int = _int("ORDER_EXPIRE_MINUTES", 120)
+    expiry_check_seconds: int = _int("EXPIRY_CHECK_SECONDS", 60)
+    grace_days: int = _int("GRACE_DAYS", 2)
+    referral_percent: int = _int("REFERRAL_PERCENT", 10)
+    crash_max_restarts: int = _int("CRASH_MAX_RESTARTS", 3)
+    crash_window_seconds: int = _int("CRASH_WINDOW_SECONDS", 3600)
+    usage_sample_seconds: int = _int("USAGE_SAMPLE_SECONDS", 300)
+    trial_enabled: bool = os.environ.get("TRIAL_ENABLED", "1") == "1"
+    telegram_bot_token: str = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+    telegram_api_base: str = os.environ.get(
+        "TELEGRAM_API_BASE", "https://api.telegram.org")
+    github_api_base: str = os.environ.get(
+        "GITHUB_API_BASE", "https://api.github.com")
+
+
+PLANS = {
+    "trial": {"id": "trial", "name": "Trial", "price_bdt": 0,
+              "ram_mb": 128, "cpus": 0.25, "disk_gb": 1, "days": 1},
+    "starter": {"id": "starter", "name": "Starter", "price_bdt": 150,
+                "ram_mb": 256, "cpus": 0.5, "disk_gb": 2, "days": 30},
+    "pro": {"id": "pro", "name": "Pro", "price_bdt": 250,
+            "ram_mb": 512, "cpus": 1.0, "disk_gb": 5, "days": 30},
+    "plus": {"id": "plus", "name": "Plus", "price_bdt": 450,
+             "ram_mb": 1024, "cpus": 2.0, "disk_gb": 10, "days": 30},
+}

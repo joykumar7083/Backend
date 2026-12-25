@@ -1,0 +1,8 @@
+# Reverse proxy example (Caddy gets HTTPS automatically).
+# Use a subdomain YOU control, pointing at the VPS. Do not reuse the
+# partner's panel domain or ports.
+api.yourdomain.com {
+    reverse_proxy 127.0.0.1:8787
+}
+# Caddy reverse_proxy passes WebSocket Upgrade headers automatically,
+# so /api/ws/events and /api/ws/bots/{id}/logs work through this as-is.
