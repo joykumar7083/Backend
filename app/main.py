@@ -224,7 +224,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 "plan_id": b["plan_id"],
                 "restart_schedule": b["restart_schedule"],
                 "auto_restart": bool(b["auto_restart"]),
-                "restart_count": b["restart_count"]}
+                "restart_count": b["restart_count"],
+                "startup_file": (b["startup_file"] if "startup_file" in b.keys() else "main.py") or "main.py"}
 
     def own_bot(bot_id, u):
         b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
@@ -437,7 +438,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             write_env(b["id"], read_env(b["id"]))
         docker.create(b["container_name"],
                       os.path.abspath(code_dir(b["id"])),
-                      os.path.abspath(env_file), plan)
+                      os.path.abspath(env_file), plan,
+                      startup_file=(b["startup_file"] if "startup_file" in b.keys() else None) or "main.py")
         if was_running and b["status"] != "suspended":
             docker.start(b["container_name"])
             db.x("UPDATE bots SET status='running', started_at=? WHERE id=?",
@@ -711,6 +713,7 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     @app.post("/api/bots")
     async def upload_bot(name: str = Form(...), plan_id: str = Form(...),
                          env: str = Form("{}"),
+                         startup_file: str = Form(""),
                          file: UploadFile = File(...),
                          u=Depends(current_user)):
         plan = PLANS.get(plan_id)
@@ -757,13 +760,19 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         bot_dir = os.path.join(cfg.data_dir, "bots", bot_id)
         code_dir = os.path.join(bot_dir, "code")
         os.makedirs(code_dir, exist_ok=True)
+        chosen_startup = "main.py"
         try:
             if fname.endswith(".py"):
-                with open(os.path.join(code_dir, "main.py"), "wb") as f:
+                chosen_startup = _safe_startup_name(startup_file) or "main.py"
+                dest = os.path.join(code_dir, chosen_startup)
+                os.makedirs(os.path.dirname(dest), exist_ok=True)
+                with open(dest, "wb") as f:
                     f.write(data)
             else:
                 _extract_zip(data, code_dir, plan["disk_gb"])
-                _ensure_main(code_dir)
+                _strip_single_top_folder(code_dir)
+                chosen_startup = _detect_startup(
+                    code_dir, _safe_startup_name(startup_file))
         except HTTPException:
             raise
         except Exception as e:
@@ -776,14 +785,16 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         container = f"bh-{bot_id}"
         try:
             docker.create(container, os.path.abspath(code_dir),
-                          os.path.abspath(env_file), plan)
+                          os.path.abspath(env_file), plan,
+                          startup_file=chosen_startup)
         except DockerError as e:
             raise HTTPException(502, f"Container create failed: {e}")
         db.x("INSERT INTO bots(id,user_id,name,plan_id,status,container_name,"
-             "env_json,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+             "env_json,expires_at,startup_file) VALUES(?,?,?,?,?,?,?,?,?)",
              (bot_id, u["id"], name.strip()[:60] or "my-bot", plan_id,
               "stopped", container,
-              json.dumps({k: "***" for k in env_vars}), expires))
+              json.dumps({k: "***" for k in env_vars}), expires,
+              chosen_startup))
         b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
         bus.publish(u["id"], "bot_status",
                     {"bot_id": bot_id, "status": "stopped",
@@ -1078,6 +1089,25 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                           "ram_mb": PLANS["trial"]["ram_mb"],
                           "days": PLANS["trial"]["days"]},
                 "plans": [PLANS[k] for k in ("starter", "pro", "plus")]}
+
+    @app.post("/api/plan/buy-wallet")
+    def buy_plan_wallet(body: UpgradeIn, u=Depends(current_user)):
+        """Buy a plan from wallet balance (no gateway round-trip)."""
+        plan = PLANS.get(body.plan_id)
+        if not plan or body.plan_id == "trial":
+            raise HTTPException(400, "Unknown plan")
+        if body.bot_id:
+            own_bot(body.bot_id, u)
+        coupon, discount = coupon_discount(body.coupon_code,
+                                           plan["price_bdt"])
+        amount = plan["price_bdt"] - discount
+        oid = wallet_paid_order(u, "plan", body.plan_id, amount, coupon,
+                                discount, {"bot_id": body.bot_id})
+        fresh = db.one("SELECT * FROM users WHERE id=?", (u["id"],))
+        return {"ok": True, "order_id": oid, "amount": amount,
+                "discount": discount, "balance": fresh["balance_bdt"],
+                "plan_name": fresh["plan_name"],
+                "plan_expires_at": fresh["plan_expires_at"]}
 
     @app.post("/api/plan/renew")
     def renew_wallet(body: RenewIn, u=Depends(current_user)):
@@ -1458,14 +1488,17 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         try:
             docker.create(container, os.path.abspath(code_dir(new_id)),
                           os.path.abspath(os.path.join(
-                              bot_dir(new_id), "env")), plan)
+                              bot_dir(new_id), "env")), plan,
+                          startup_file=(b["startup_file"] if "startup_file" in b.keys() else None) or "main.py")
         except DockerError as e:
             shutil.rmtree(bot_dir(new_id), ignore_errors=True)
             raise HTTPException(502, f"Container create failed: {e}")
         db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
-             "container_name,env_json,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+             "container_name,env_json,expires_at,startup_file) "
+             "VALUES(?,?,?,?,?,?,?,?,?)",
              (new_id, u["id"], (b["name"] + " copy")[:60], b["plan_id"],
-              "stopped", container, b["env_json"], b["expires_at"]))
+              "stopped", container, b["env_json"], b["expires_at"],
+              (b["startup_file"] if "startup_file" in b.keys() else None) or "main.py"))
         nb = db.one("SELECT * FROM bots WHERE id=?", (new_id,))
         return {"bot": bot_json(nb),
                 "note": "Clone shares the original expiry date."}
@@ -1754,6 +1787,86 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                         headers={"Content-Disposition":
                                  f'attachment; filename="{bot_id}-files.zip"'})
 
+    class FileCreateIn(BaseModel):
+        path: str
+        content: str = ""
+
+    class ExtractIn(BaseModel):
+        path: str
+
+    class StartupIn(BaseModel):
+        startup_file: str
+
+    @app.post("/api/bots/{bot_id}/files/create")
+    def create_file(bot_id: str, body: FileCreateIn,
+                    u=Depends(current_user)):
+        own_bot(bot_id, u)
+        dest, rel = safe_code_path(bot_id, body.path)
+        if not rel or rel == ".packages" or rel.startswith(".packages/"):
+            raise HTTPException(400, "File name needed")
+        if os.path.exists(dest):
+            raise HTTPException(409, "A file with that name already exists")
+        if len(body.content.encode()) > 512 * 1024:
+            raise HTTPException(400, "Content too big (max 512 KB)")
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        with open(dest, "w", encoding="utf-8") as f:
+            f.write(body.content)
+        return {"ok": True, "path": rel}
+
+    @app.post("/api/bots/{bot_id}/files/extract")
+    def extract_zip_file(bot_id: str, body: ExtractIn,
+                         u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        dest, rel = safe_code_path(bot_id, body.path)
+        if not rel or not os.path.isfile(dest):
+            raise HTTPException(404, "Zip file not found")
+        if not rel.lower().endswith(".zip"):
+            raise HTTPException(400, "Only .zip files can be extracted")
+        with open(dest, "rb") as f:
+            data = f.read()
+        target = os.path.dirname(dest)
+        before = sum(len(files) for _, _, files in os.walk(target))
+        _extract_zip(data, target, PLANS[b["plan_id"]]["disk_gb"])
+        after = sum(len(files) for _, _, files in os.walk(target))
+        return {"ok": True, "path": rel,
+                "extracted_files": max(after - before, 0),
+                "note": "Extracted into the same folder. Set the "
+                        "startup file in Settings if needed, then "
+                        "restart the bot."}
+
+    @app.put("/api/bots/{bot_id}/startup")
+    def set_startup(bot_id: str, body: StartupIn,
+                    u=Depends(current_user)):
+        b = own_bot(bot_id, u)
+        if b["status"] == "suspended":
+            raise HTTPException(403, "Bot suspended by admin")
+        rel = _safe_startup_name(body.startup_file)
+        if not rel:
+            raise HTTPException(
+                400, "Startup file must be a .py file inside the bot")
+        dest, safe_rel = safe_code_path(bot_id, rel)
+        if not os.path.isfile(dest):
+            raise HTTPException(
+                404, f"{rel} not found. Upload it or pick another file.")
+        db.x("UPDATE bots SET startup_file=? WHERE id=?",
+             (safe_rel, bot_id))
+        try:
+            recreate_container(db.one(
+                "SELECT * FROM bots WHERE id=?", (bot_id,)))
+        except Exception as e:
+            raise HTTPException(
+                502, f"Startup file saved but container recreate "
+                     f"failed: {e}")
+        bus.publish(u["id"], "bot_status",
+                    {"bot_id": bot_id,
+                     "status": db.one(
+                         "SELECT status FROM bots WHERE id=?",
+                         (bot_id,))["status"],
+                     "action": "startup_changed",
+                     "startup_file": safe_rel})
+        return {"ok": True, "startup_file": safe_rel,
+                "note": "Container recreated with the new startup file."}
+
     # ---- env editor (values never returned raw) ----
     @app.get("/api/bots/{bot_id}/env")
     def get_env(bot_id: str, u=Depends(current_user)):
@@ -1828,7 +1941,9 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             manifest = os.path.join(tmp, "backup-manifest.json")
             if os.path.exists(manifest):
                 os.remove(manifest)
-            _ensure_main(tmp)
+            _strip_single_top_folder(tmp)
+            restored_startup = _detect_startup(
+                tmp, (b["startup_file"] if "startup_file" in b.keys() else None))
         except HTTPException:
             shutil.rmtree(tmp, ignore_errors=True)
             raise
@@ -1842,8 +1957,9 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             pass
         shutil.rmtree(code_dir(bot_id), ignore_errors=True)
         os.rename(tmp, code_dir(bot_id))
-        db.x("UPDATE bots SET status=? WHERE id=?",
-             ("running" if was_running else "stopped", bot_id))
+        db.x("UPDATE bots SET status=?, startup_file=? WHERE id=?",
+             ("running" if was_running else "stopped",
+              restored_startup, bot_id))
         try:
             recreate_container(
                 db.one("SELECT * FROM bots WHERE id=?", (bot_id,)))
@@ -1928,7 +2044,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             for entry in os.listdir(src):
                 shutil.move(os.path.join(src, entry),
                             os.path.join(code_dir(bot_id), entry))
-            _ensure_main(code_dir(bot_id))
+            _strip_single_top_folder(code_dir(bot_id))
+            gh_startup = _detect_startup(code_dir(bot_id))
         except HTTPException:
             shutil.rmtree(bot_dir(bot_id), ignore_errors=True)
             raise
@@ -1942,15 +2059,18 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         container = f"bh-{bot_id}"
         try:
             docker.create(container, os.path.abspath(code_dir(bot_id)),
-                          os.path.abspath(env_file), plan)
+                          os.path.abspath(env_file), plan,
+                          startup_file=gh_startup)
         except DockerError as e:
             shutil.rmtree(bot_dir(bot_id), ignore_errors=True)
             raise HTTPException(502, f"Container create failed: {e}")
         db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
-             "container_name,env_json,expires_at) VALUES(?,?,?,?,?,?,?,?)",
+             "container_name,env_json,expires_at,startup_file) "
+             "VALUES(?,?,?,?,?,?,?,?,?)",
              (bot_id, u["id"], body.name.strip()[:60] or repo,
               body.plan_id, "stopped", container,
-              json.dumps({k: "***" for k in env_vars}), expires))
+              json.dumps({k: "***" for k in env_vars}), expires,
+              gh_startup))
         b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
         return {"bot": bot_json(b)}
 
@@ -2484,23 +2604,77 @@ def _extract_zip(data, code_dir, disk_gb):
                 out.write(src.read())
 
 
-def _ensure_main(code_dir):
-    if os.path.exists(os.path.join(code_dir, "main.py")):
+_STARTUP_CANDIDATES = ("main.py", "bot.py", "app.py", "run.py",
+                       "index.py", "server.py", "start.py")
+
+
+def _safe_startup_name(value):
+    """Validate a user-chosen startup path: relative .py inside code."""
+    if not value:
+        return None
+    rel = str(value).strip().replace("\\", "/").lstrip("/")
+    parts = [p for p in rel.split("/") if p not in ("", ".")]
+    if (not parts or ".." in parts or ".packages" in parts
+            or not parts[-1].lower().endswith(".py")):
+        return None
+    return "/".join(parts)
+
+
+def _strip_single_top_folder(code_dir):
+    """Zip made from a folder (mybot/main.py) -> move contents up."""
+    try:
+        entries = [e for e in os.listdir(code_dir) if e != ".packages"]
+    except OSError:
         return
-    pys = []
+    if len(entries) != 1:
+        return
+    top = os.path.join(code_dir, entries[0])
+    if not os.path.isdir(top):
+        return
+    # Only strip when the folder actually holds python code.
+    has_py = any(f.endswith(".py") for _, _, files in os.walk(top)
+                 for f in files)
+    if not has_py:
+        return
+    for entry in os.listdir(top):
+        shutil.move(os.path.join(top, entry),
+                    os.path.join(code_dir, entry))
+    os.rmdir(top)
+
+
+def _detect_startup(code_dir, preferred=None):
+    """Pick the entry .py: user's choice, then common names at root,
+    then any root .py, then common names in a subfolder."""
+    if preferred and os.path.isfile(os.path.join(code_dir, preferred)):
+        return preferred
+    root_pys = sorted(f for f in os.listdir(code_dir)
+                      if f.lower().endswith(".py")
+                      and os.path.isfile(os.path.join(code_dir, f)))
+    for cand in _STARTUP_CANDIDATES:
+        if cand in root_pys:
+            return cand
+    if root_pys:
+        return root_pys[0]
+    found = []
     for root, dirs, files in os.walk(code_dir):
-        if ".packages" in root:
-            continue
+        dirs[:] = [d for d in dirs if d != ".packages"]
         for f in files:
-            if f.endswith(".py"):
-                pys.append(os.path.join(root, f))
-    if len(pys) == 1:
-        os.rename(pys[0], os.path.join(code_dir, "main.py"))
-    elif not pys:
-        raise HTTPException(400, "Zip has no .py file / main.py")
-    else:
+            if f.lower().endswith(".py"):
+                found.append(os.path.relpath(
+                    os.path.join(root, f), code_dir).replace(os.sep, "/"))
+    if not found:
         raise HTTPException(
-            400, "Zip must contain main.py as the entry file")
+            400, "No .py file found. Zip must contain your bot code, "
+                 "for example main.py or bot.py")
+    for cand in _STARTUP_CANDIDATES:
+        for rel in sorted(found):
+            if rel.rsplit("/", 1)[-1] == cand:
+                return rel
+    return sorted(found)[0]
+
+
+def _ensure_main(code_dir):
+    return _detect_startup(code_dir)
 
 
 app = create_app()

@@ -5,6 +5,7 @@ Never lists/stops/removes anything else (partner's Pterodactyl
 containers on the shared VPS must not be touched).
 """
 import json
+import shlex
 import subprocess
 
 
@@ -61,8 +62,9 @@ class FakeDocker:
     def ensure_network(self):
         pass
 
-    def create(self, name, code_dir, env_file, plan):
+    def create(self, name, code_dir, env_file, plan, startup_file="main.py"):
         self.containers[name] = {"state": "created", "exit_code": 0,
+                                 "startup_file": startup_file,
                                  "logs": "fake container created\n"}
 
     def start(self, name):
@@ -135,14 +137,23 @@ class RealDocker:
                        "com.docker.network.bridge.enable_icc=false",
                        self.network])
 
-    def create(self, name, code_dir, env_file, plan):
+    def create(self, name, code_dir, env_file, plan, startup_file="main.py"):
         self.ensure_network()
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        # Install requirements.txt (root, or beside the startup file)
+        # before running the chosen startup file. Path is validated
+        # by the API; shlex.quote keeps it a single shell word anyway.
+        start_dir = startup_file.rsplit("/", 1)[0] \
+            if "/" in startup_file else "."
         cmd = (
+            f"cd {shlex.quote(start_dir)} && "
             "if [ -f requirements.txt ]; then "
             "pip install -q --no-cache-dir --target /app/.packages "
-            "-r requirements.txt || exit 1; fi; "
-            "exec python -u main.py")
+            "-r requirements.txt || exit 1; "
+            "elif [ -f /app/requirements.txt ]; then "
+            "pip install -q --no-cache-dir --target /app/.packages "
+            "-r /app/requirements.txt || exit 1; fi; "
+            f"exec python -u {shlex.quote(startup_file.rsplit('/', 1)[-1])}")
         self._run([
             "create", "--name", name,
             "--network", self.network,
