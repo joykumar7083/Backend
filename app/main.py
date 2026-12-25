@@ -143,6 +143,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         u = user_from_payload(payload)
         if not u:
             raise HTTPException(401, "Session expired, login again")
+        if u["banned"]:
+            raise HTTPException(403, "Account suspended")
         return u
 
     def ws_user(ws):
@@ -161,7 +163,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                                  algorithms=["HS256"])
         except jwt.PyJWTError:
             return None
-        return user_from_payload(payload)
+        u = user_from_payload(payload)
+        return None if (u and u["banned"]) else u
 
     def env_secrets(bot_id):
         """Env values (>=8 chars) to strip from logs if a bot prints
@@ -472,7 +475,7 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             meta = {}
         record_coupon_use(o)
         if o["purpose"] == "wallet_topup":
-            credit(o["user_id"], o["amount_bdt"], "wallet_topup", o["id"])
+            credit(o["user_id"], (o["amount_bdt"] or 0) + (o["discount_bdt"] or 0), "wallet_topup", o["id"])
         elif o["purpose"] in ("plan", "renew") and o["plan_id"] in PLANS:
             plan = PLANS[o["plan_id"]]
             user = db.one("SELECT * FROM users WHERE id=?", (o["user_id"],))
@@ -574,6 +577,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                    (body.email.strip().lower(),))
         if not u or not check_pw(body.password, u["password_hash"]):
             raise HTTPException(401, "Wrong email or password")
+        if u["banned"]:
+            raise HTTPException(403, "Account suspended")
         login_attempts.pop(key, None)
         return {"token": make_token(
                     u, request.headers.get("user-agent", "")),
@@ -1963,13 +1968,150 @@ def create_app(cfg=None, docker=None, sk_transport=None,
 
     @app.get("/api/admin/bots", dependencies=[Depends(admin)])
     def admin_bots():
-        return {"bots": [bot_json(b) for b in
-                         db.q("SELECT * FROM bots ORDER BY created_at DESC")]}
+        owners = {r["id"]: r["email"] for r in
+                  db.q("SELECT id,email FROM users")}
+        return {"bots": [bot_json(b) | {"user_id": b["user_id"],
+                                        "owner_email": owners.get(b["user_id"], "")}
+                         for b in db.q("SELECT * FROM bots "
+                                       "ORDER BY created_at DESC")]}
 
     @app.get("/api/admin/orders", dependencies=[Depends(admin)])
     def admin_orders():
         return {"orders": [dict(r) for r in db.q(
             "SELECT * FROM orders ORDER BY created_at DESC LIMIT 200")]}
+
+    class AdminBalanceIn(BaseModel):
+        email: str
+        amount_bdt: int
+        note: str = ""
+
+    @app.post("/api/admin/balance", dependencies=[Depends(admin)])
+    def admin_balance(body: AdminBalanceIn):
+        """Add (positive) or deduct (negative) wallet balance by email.
+        Recorded in the transaction ledger as admin_adjustment."""
+        if body.amount_bdt == 0 or abs(body.amount_bdt) > 100000:
+            raise HTTPException(400, "Amount must be 1..100000 or negative")
+        user = db.one("SELECT * FROM users WHERE email=?",
+                      (body.email.strip().lower(),))
+        if not user:
+            raise HTTPException(404, "User not found")
+        if body.amount_bdt < 0 and (user["balance_bdt"] or 0) + body.amount_bdt < 0:
+            raise HTTPException(400, "Balance cannot go below zero")
+        bal = credit(user["id"], body.amount_bdt, "admin_adjustment",
+                     body.note.strip()[:100] or None)
+        bus.publish(user["id"], "balance_changed",
+                    {"balance": bal, "reason": "admin_adjustment"})
+        return {"ok": True, "email": user["email"], "balance_bdt": bal}
+
+    @app.get("/api/admin/stats", dependencies=[Depends(admin)])
+    def admin_stats():
+        def one(sql, args=()):
+            r = db.one(sql, args)
+            return list(r)[0] if r and list(r)[0] is not None else 0
+        today = now().strftime("%Y-%m-%d")
+        return {
+            "users": one("SELECT COUNT(*) FROM users"),
+            "bots_total": one("SELECT COUNT(*) FROM bots"),
+            "bots_running": one("SELECT COUNT(*) FROM bots "
+                                "WHERE status='running'"),
+            "orders_paid": one("SELECT COUNT(*) FROM orders "
+                               "WHERE status='paid'"),
+            "revenue_bdt": one("SELECT SUM(amount_bdt) FROM orders "
+                               "WHERE status='paid'"),
+            "revenue_today_bdt": one(
+                "SELECT SUM(amount_bdt) FROM orders WHERE status='paid' "
+                "AND date(paid_at)=date(?)", (today,)),
+            "pending_orders": one("SELECT COUNT(*) FROM orders "
+                                  "WHERE status='pending'"),
+            "open_tickets": one("SELECT COUNT(*) FROM tickets "
+                                "WHERE status!='closed'"),
+            "total_balance_bdt": one("SELECT SUM(balance_bdt) FROM users"),
+        }
+
+    class AdminPlanIn(BaseModel):
+        plan_id: str
+        days: int | None = None
+
+    @app.post("/api/admin/users/{user_id}/plan",
+              dependencies=[Depends(admin)])
+    def admin_set_plan(user_id: int, body: AdminPlanIn):
+        user = db.one("SELECT * FROM users WHERE id=?", (user_id,))
+        if not user:
+            raise HTTPException(404, "User not found")
+        if body.plan_id == "none":
+            db.x("UPDATE users SET plan_id=NULL, plan_name='No plan', "
+                 "plan_expires_at=NULL, pending_plan_id=NULL WHERE id=?",
+                 (user_id,))
+            return {"ok": True, "plan_id": None, "plan_expires_at": None}
+        plan = PLANS.get(body.plan_id)
+        if not plan:
+            raise HTTPException(400, "Unknown plan")
+        days = body.days if body.days is not None else plan["days"]
+        if days <= 0 or days > 3650:
+            raise HTTPException(400, "Days must be 1-3650")
+        expires = iso(now() + timedelta(days=days))
+        db.x("UPDATE users SET plan_id=?, plan_name=?, plan_expires_at=?, "
+             "pending_plan_id=NULL WHERE id=?",
+             (plan["id"], plan["name"], expires, user_id))
+        db.x("UPDATE bots SET expires_at=?, plan_id=? WHERE user_id=?",
+             (expires, plan["id"], user_id))
+        bus.publish(user_id, "balance_changed",
+                    {"balance": user["balance_bdt"],
+                     "plan_name": plan["name"], "reason": "admin_plan"})
+        return {"ok": True, "plan_id": plan["id"],
+                "plan_name": plan["name"], "plan_expires_at": expires}
+
+    class AdminBanIn(BaseModel):
+        banned: bool
+
+    @app.post("/api/admin/users/{user_id}/ban",
+              dependencies=[Depends(admin)])
+    def admin_ban(user_id: int, body: AdminBanIn):
+        cur = db.x("UPDATE users SET banned=? WHERE id=?",
+                   (1 if body.banned else 0, user_id))
+        if cur.rowcount != 1:
+            raise HTTPException(404, "User not found")
+        return {"ok": True, "user_id": user_id, "banned": body.banned}
+
+    @app.delete("/api/admin/bots/{bot_id}", dependencies=[Depends(admin)])
+    def admin_delete_bot(bot_id: str):
+        b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        if not b:
+            raise HTTPException(404, "Bot not found")
+        delete_bot_record(b)
+        bus.publish(b["user_id"], "bot_status",
+                    {"bot_id": bot_id, "status": "deleted",
+                     "action": "admin_delete"})
+        return {"ok": True}
+
+    @app.post("/api/admin/orders/{order_id}/mark-paid",
+              dependencies=[Depends(admin)])
+    def admin_mark_paid(order_id: str):
+        o = db.one("SELECT * FROM orders WHERE id=?", (order_id,))
+        if not o:
+            raise HTTPException(404, "Order not found")
+        cur = db.x("UPDATE orders SET status='paid', paid_at=? "
+                   "WHERE id=? AND status='pending'",
+                   (iso(now()), order_id))
+        if cur.rowcount != 1:
+            raise HTTPException(400, f"Order is {o['status']}, not pending")
+        fulfill_order(o)
+        return {"ok": True, "order_id": order_id, "status": "paid"}
+
+    @app.post("/api/admin/orders/{order_id}/cancel",
+              dependencies=[Depends(admin)])
+    def admin_cancel_order(order_id: str):
+        o = db.one("SELECT * FROM orders WHERE id=?", (order_id,))
+        if not o:
+            raise HTTPException(404, "Order not found")
+        cur = db.x("UPDATE orders SET status='cancelled' "
+                   "WHERE id=? AND status='pending'", (order_id,))
+        if cur.rowcount != 1:
+            raise HTTPException(400, f"Order is {o['status']}, not pending")
+        bus.publish(o["user_id"], "order_failed",
+                    {"order_id": order_id, "status": "cancelled",
+                     "amount": o["amount_bdt"]})
+        return {"ok": True, "order_id": order_id, "status": "cancelled"}
 
     @app.post("/api/admin/bots/{bot_id}/suspend",
               dependencies=[Depends(admin)])
