@@ -81,6 +81,11 @@ class FakeDocker:
         self.stop(name)
         self.start(name)
 
+    def set_restart_policy_no(self, name):
+        c = self.containers.get(name)
+        if c:
+            c["restart_policy"] = "no"
+
     def remove(self, name):
         self.containers.pop(name, None)
 
@@ -165,7 +170,9 @@ class RealDocker:
             "--tmpfs", "/tmp:size=64m",
             "--cap-drop", "ALL",
             "--security-opt", "no-new-privileges",
-            "--restart", "unless-stopped",
+            "--restart", "no",  # backend crash worker owns restarts;
+            # unless-stopped crash-looped missing startup files
+            # inside the container while DB said "running"
             "--log-driver", "json-file",
             "--log-opt", "max-size=5m", "--log-opt", "max-file=2",
             "--env-file", env_file,
@@ -184,6 +191,12 @@ class RealDocker:
 
     def restart(self, name):
         self._run(["restart", "-t", "10", name], timeout=60)
+
+    def set_restart_policy_no(self, name):
+        """Migrate pre-existing containers off unless-stopped
+        without recreating them (logs preserved)."""
+        subprocess.run(["docker", "update", "--restart=no", name],
+                       capture_output=True, text=True)
 
     def remove(self, name):
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)

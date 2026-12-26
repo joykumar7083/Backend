@@ -55,6 +55,10 @@ class AuthIn(BaseModel):
     referral_code: str = ""
 
 
+class CreateEmptyIn(BaseModel):
+    name: str
+
+
 class OrderIn(BaseModel):
     plan_id: str | None = None
     amount: int | None = None
@@ -225,13 +229,47 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 "restart_schedule": b["restart_schedule"],
                 "auto_restart": bool(b["auto_restart"]),
                 "restart_count": b["restart_count"],
-                "startup_file": (b["startup_file"] if "startup_file" in b.keys() else "main.py") or "main.py"}
+                "startup_file": (b["startup_file"] if "startup_file" in b.keys() else "main.py") or "main.py",
+                "suspend_reason": (b["suspend_reason"]
+                                   if "suspend_reason" in b.keys()
+                                   else None),
+                "delete_at": (iso(parse_dt(b["expires_at"]) +
+                                  timedelta(days=cfg.grace_days))
+                              if status == "suspended"
+                              and "suspend_reason" in b.keys()
+                              and b["suspend_reason"] == "expired"
+                              and parse_dt(b["expires_at"]) else None)}
 
     def own_bot(bot_id, u):
         b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
         if not b or b["user_id"] != u["id"]:
             raise HTTPException(404, "Bot not found")
         return b
+
+    def suspend_reason(b):
+        return b["suspend_reason"] if "suspend_reason" in b.keys() \
+            else None
+
+    def reject_if_suspended(bot_id, u):
+        """Admin-suspended servers cannot be renewed. Expired-
+        suspended servers CAN renew during the grace period."""
+        b = own_bot(bot_id, u)
+        if b["status"] == "suspended" \
+                and suspend_reason(b) != "expired":
+            raise HTTPException(
+                403, "Server is suspended. Contact support.")
+        return b
+
+    def startup_file_of(b):
+        return (b["startup_file"] if "startup_file" in b.keys()
+                else None) or "main.py"
+
+    def startup_exists(b):
+        try:
+            dest, _ = safe_code_path(b["id"], startup_file_of(b))
+        except HTTPException:
+            return False
+        return os.path.isfile(dest)
 
     def check_capacity(exclude_bot_id=None):
         rows = db.q("SELECT id, plan_id FROM bots WHERE status='running'")
@@ -440,12 +478,14 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                       os.path.abspath(code_dir(b["id"])),
                       os.path.abspath(env_file), plan,
                       startup_file=(b["startup_file"] if "startup_file" in b.keys() else None) or "main.py")
-        if was_running and b["status"] != "suspended":
+        if was_running and b["status"] != "suspended" \
+                and startup_exists(b):
             docker.start(b["container_name"])
             db.x("UPDATE bots SET status='running', started_at=? WHERE id=?",
                  (iso(now()), b["id"]))
         elif b["status"] != "suspended":
-            db.x("UPDATE bots SET status='stopped' WHERE id=?", (b["id"],))
+            db.x("UPDATE bots SET status=? WHERE id=?",
+                 ("crashed" if was_running else "stopped", b["id"]))
 
     def referral_commission(o):
         if o["purpose"] not in ("plan", "renew", "upgrade"):
@@ -488,13 +528,18 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             db.x("UPDATE users SET plan_id=?, plan_name=?, "
                  "plan_expires_at=?, pending_plan_id=NULL WHERE id=?",
                  (plan["id"], plan["name"], expires, o["user_id"]))
+            clear = ("suspend_reason=NULL, status=CASE WHEN "
+                     "status='suspended' AND "
+                     "suspend_reason='expired' THEN 'stopped' "
+                     "ELSE status END")
             if meta.get("bot_id"):
-                db.x("UPDATE bots SET expires_at=?, plan_id=? WHERE id=? "
-                     "AND user_id=?",
+                db.x(f"UPDATE bots SET expires_at=?, plan_id=?, {clear} "
+                     "WHERE id=? AND user_id=?",
                      (expires, plan["id"], meta["bot_id"], o["user_id"]))
             else:
-                db.x("UPDATE bots SET expires_at=? WHERE user_id=? AND "
-                     "plan_id=?", (expires, o["user_id"], plan["id"]))
+                db.x(f"UPDATE bots SET expires_at=?, {clear} "
+                     "WHERE user_id=? AND plan_id=?",
+                     (expires, o["user_id"], plan["id"]))
         elif o["purpose"] == "upgrade" and o["plan_id"] in PLANS:
             plan = PLANS[o["plan_id"]]
             user = db.one("SELECT * FROM users WHERE id=?", (o["user_id"],))
@@ -624,7 +669,10 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             if amount < 10 or amount > 50000:
                 raise HTTPException(400, "Amount must be BDT 10-50000")
         if body.bot_id:
-            own_bot(body.bot_id, u)  # 404 if not theirs
+            if purpose == "renew":
+                reject_if_suspended(body.bot_id, u)
+            else:
+                own_bot(body.bot_id, u)  # 404 if not theirs
         coupon, discount = coupon_discount(body.coupon_code, amount)
         amount = amount - discount
         order_id = "ord_" + secrets.token_hex(8)
@@ -801,19 +849,75 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                      "action": "created"})
         return {"bot": bot_json(b)}
 
+    @app.post("/api/bots/create-empty")
+    def create_empty_bot(body: CreateEmptyIn,
+                         u=Depends(current_user)):
+        """Pterodactyl-style: name only, empty server, upload later."""
+        name = (body.name or "").strip()[:60]
+        if not name:
+            raise HTTPException(400, "Server name is required")
+        if not (plan_active(u) and u["plan_id"] in PLANS):
+            raise HTTPException(
+                402, "Buy a plan first to create a server")
+        plan = PLANS[u["plan_id"]]
+        total = db.one("SELECT COUNT(*) c FROM bots")["c"]
+        if total >= cfg.max_bots:
+            raise HTTPException(503, "Server full, new bots paused")
+        bot_id = "bot_" + secrets.token_hex(6)
+        os.makedirs(code_dir(bot_id), exist_ok=True)
+        env_file = write_env(bot_id, {})
+        container = f"bh-{bot_id}"
+        try:
+            docker.create(container,
+                          os.path.abspath(code_dir(bot_id)),
+                          os.path.abspath(env_file), plan,
+                          startup_file="main.py")
+        except DockerError as e:
+            raise HTTPException(502, f"Container create failed: {e}")
+        db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
+             "container_name,env_json,expires_at,startup_file) "
+             "VALUES(?,?,?,?,?,?,?,?,?)",
+             (bot_id, u["id"], name, u["plan_id"], "stopped",
+              container, "{}", u["plan_expires_at"], "main.py"))
+        b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        bus.publish(u["id"], "bot_status",
+                    {"bot_id": bot_id, "status": "stopped",
+                     "action": "created"})
+        return {"bot": bot_json(b)}
+
     def _bot_action(bot_id, u, action):
         b = own_bot(bot_id, u)
         if b["status"] == "suspended":
+            if suspend_reason(b) == "expired":
+                raise HTTPException(
+                    402, "Server expired. Renew within "
+                         f"{cfg.grace_days} days or it will be "
+                         "deleted.")
             raise HTTPException(403, "Bot suspended by admin")
         if action in ("start", "restart"):
             exp = parse_dt(b["expires_at"])
-            if exp and exp + timedelta(days=cfg.grace_days) <= now():
+            if exp and exp <= now():
                 raise HTTPException(402, "Plan expired, renew to start bot")
             plan = PLANS[b["plan_id"]]
             if check_capacity(exclude_bot_id=bot_id) + plan["ram_mb"] \
                     > cfg.bot_ram_budget_mb:
                 raise HTTPException(
                     503, "Server RAM budget full, try again later")
+            if not startup_exists(b):
+                # Never start a container whose startup file is
+                # missing: it crash-loops while looking "running".
+                db.x("UPDATE bots SET status='crashed', "
+                     "crash_stopped=1, last_crash_at=? WHERE id=?",
+                     (iso(now()), bot_id))
+                bus.publish(u["id"], "bot_crashed",
+                            {"bot_id": bot_id, "status": "crashed",
+                             "reason": "startup_missing"})
+                raise HTTPException(
+                    400, f"Startup file {startup_file_of(b)} not "
+                         "found. Upload it in Files or change "
+                         "startup file.")
+            # Migrate old containers off unless-stopped in place.
+            docker.set_restart_policy_no(b["container_name"])
         try:
             getattr(docker, action)(b["container_name"])
         except DockerError as e:
@@ -1118,7 +1222,7 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         if not plan or plan_id == "trial":
             raise HTTPException(400, "No plan to renew, buy a plan first")
         if body.bot_id:
-            own_bot(body.bot_id, u)
+            reject_if_suspended(body.bot_id, u)
         coupon, discount = coupon_discount(body.coupon_code,
                                            plan["price_bdt"])
         amount = plan["price_bdt"] - discount
@@ -1450,6 +1554,11 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                     results.append({"bot_id": bot_id, "ok": True,
                                     "status": "deleted"})
                 elif body.action == "renew":
+                    if b["status"] == "suspended" \
+                            and suspend_reason(b) != "expired":
+                        raise HTTPException(
+                            403, "Server is suspended. "
+                                 "Contact support.")
                     plan = PLANS[b["plan_id"]]
                     if b["plan_id"] == "trial":
                         raise HTTPException(400, "Trial cannot renew")
@@ -1458,7 +1567,11 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                     if bal is None:
                         raise HTTPException(402, "Not enough balance")
                     expires = extend_expiry(b["expires_at"], plan["days"])
-                    db.x("UPDATE bots SET expires_at=? WHERE id=?",
+                    db.x("UPDATE bots SET expires_at=?, "
+                         "suspend_reason=NULL, status=CASE WHEN "
+                         "status='suspended' AND "
+                         "suspend_reason='expired' THEN 'stopped' "
+                         "ELSE status END WHERE id=?",
                          (expires, bot_id))
                     results.append({"bot_id": bot_id, "ok": True,
                                     "expires_at": expires,
@@ -2173,7 +2286,10 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         db.x("UPDATE users SET plan_id=?, plan_name=?, plan_expires_at=?, "
              "pending_plan_id=NULL WHERE id=?",
              (plan["id"], plan["name"], expires, user_id))
-        db.x("UPDATE bots SET expires_at=?, plan_id=? WHERE user_id=?",
+        db.x("UPDATE bots SET expires_at=?, plan_id=?, "
+             "suspend_reason=NULL, status=CASE WHEN "
+             "status='suspended' AND suspend_reason='expired' "
+             "THEN 'stopped' ELSE status END WHERE user_id=?",
              (expires, plan["id"], user_id))
         bus.publish(user_id, "balance_changed",
                     {"balance": user["balance_bdt"],
@@ -2243,7 +2359,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             docker.stop(b["container_name"])
         except DockerError:
             pass
-        db.x("UPDATE bots SET status='suspended' WHERE id=?", (bot_id,))
+        db.x("UPDATE bots SET status='suspended', "
+             "suspend_reason='admin' WHERE id=?", (bot_id,))
         bus.publish(b["user_id"], "bot_status",
                     {"bot_id": bot_id, "status": "suspended",
                      "action": "suspend"})
@@ -2253,13 +2370,25 @@ def create_app(cfg=None, docker=None, sk_transport=None,
               dependencies=[Depends(admin)])
     def admin_unsuspend(bot_id: str):
         b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
-        cur = db.x("UPDATE bots SET status='stopped' WHERE id=? AND "
-                   "status='suspended'", (bot_id,))
-        if b and cur.rowcount == 1:
+        if not b or b["status"] != "suspended":
+            return {"ok": True}
+        exp = parse_dt(b["expires_at"])
+        if exp and exp <= now():
+            # Unsuspend must not bypass expiry: stays suspended
+            # as expired (renewable, deletes after grace).
+            db.x("UPDATE bots SET suspend_reason='expired' "
+                 "WHERE id=?", (bot_id,))
             bus.publish(b["user_id"], "bot_status",
-                        {"bot_id": bot_id, "status": "stopped",
-                         "action": "unsuspend"})
-        return {"ok": True}
+                        {"bot_id": bot_id, "status": "suspended",
+                         "action": "expired"})
+            return {"ok": True, "status": "suspended",
+                    "suspend_reason": "expired"}
+        db.x("UPDATE bots SET status='stopped', suspend_reason=NULL "
+             "WHERE id=?", (bot_id,))
+        bus.publish(b["user_id"], "bot_status",
+                    {"bot_id": bot_id, "status": "stopped",
+                     "action": "unsuspend"})
+        return {"ok": True, "status": "stopped"}
 
     @app.post("/api/admin/coupons", dependencies=[Depends(admin)])
     def admin_create_coupon(body: CouponIn):
@@ -2431,7 +2560,10 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             db.x("UPDATE users SET plan_id=?, plan_name=?, "
                  "plan_expires_at=?, pending_plan_id=NULL WHERE id=?",
                  (plan["id"], plan["name"], expires, u["id"]))
-            db.x("UPDATE bots SET expires_at=?, plan_id=? WHERE user_id=? "
+            db.x("UPDATE bots SET expires_at=?, plan_id=?, "
+                 "suspend_reason=NULL, status=CASE WHEN "
+                 "status='suspended' AND suspend_reason='expired' "
+                 "THEN 'stopped' ELSE status END WHERE user_id=? "
                  "AND plan_id IN (?,?)",
                  (expires, target_id, u["id"], u["plan_id"], target_id))
             order_id = "ord_" + secrets.token_hex(8)
@@ -2501,7 +2633,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             if not window_start or (t - window_start).total_seconds() \
                     > cfg.crash_window_seconds:
                 count, window_start = 0, t
-            if b["auto_restart"] and count < cfg.crash_max_restarts:
+            if b["auto_restart"] and count < cfg.crash_max_restarts \
+                    and startup_exists(b):
                 try:
                     docker.start(b["container_name"])
                     db.x("UPDATE bots SET status='running', started_at=?, "
@@ -2531,25 +2664,48 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             telegram_notify(
                 b["user_id"], f"Bot '{b['name']}' crashed (exit {code}) "
                 "and auto-restart limit reached. Check logs in the app.")
-        # expiry stop after grace period
-        for b in db.q("SELECT * FROM bots WHERE status='running' AND "
-                      "expires_at IS NOT NULL"):
+        # expiry: auto-suspend at expires_at (reason 'expired',
+        # renew allowed), auto-delete after grace_days without
+        # renew. Admin-suspended bots are never auto-deleted.
+        for b in db.q("SELECT * FROM bots WHERE expires_at IS NOT NULL"):
             exp = parse_dt(b["expires_at"])
-            if exp and exp + timedelta(days=cfg.grace_days) <= t:
-                try:
-                    docker.stop(b["container_name"])
-                except DockerError:
-                    pass
-                db.x("UPDATE bots SET status='stopped' WHERE id=?",
-                     (b["id"],))
+            if not exp or exp > t:
+                continue
+            if b["status"] == "suspended" \
+                    and suspend_reason(b) != "expired":
+                continue  # admin hold
+            if exp + timedelta(days=cfg.grace_days) <= t:
+                delete_bot_record(b)
                 bus.publish(b["user_id"], "bot_expired",
-                            {"bot_id": b["id"], "status": "stopped"})
+                            {"bot_id": b["id"], "status": "deleted"})
                 bus.publish(b["user_id"], "bot_status",
-                            {"bot_id": b["id"], "status": "stopped",
-                             "action": "expired"})
+                            {"bot_id": b["id"], "status": "deleted",
+                             "action": "expired_delete"})
                 telegram_notify(
-                    b["user_id"], f"Bot '{b['name']}' stopped: plan "
-                    "expired (grace period over). Renew to start again.")
+                    b["user_id"], f"Bot '{b['name']}' was deleted: "
+                    f"plan expired and not renewed within "
+                    f"{cfg.grace_days} days.")
+                continue
+            if b["status"] == "suspended":
+                continue  # already expired-suspended, in grace
+            try:
+                docker.stop(b["container_name"])
+            except DockerError:
+                pass
+            db.x("UPDATE bots SET status='suspended', "
+                 "suspend_reason='expired' WHERE id=?", (b["id"],))
+            delete_at = iso(exp + timedelta(days=cfg.grace_days))
+            bus.publish(b["user_id"], "bot_expired",
+                        {"bot_id": b["id"], "status": "suspended",
+                         "suspend_reason": "expired",
+                         "delete_at": delete_at})
+            bus.publish(b["user_id"], "bot_status",
+                        {"bot_id": b["id"], "status": "suspended",
+                         "action": "expired"})
+            telegram_notify(
+                b["user_id"], f"Bot '{b['name']}' suspended: plan "
+                f"expired. Renew within {cfg.grace_days} days "
+                f"(before {delete_at} UTC) or it will be deleted.")
         # usage sampling + prune older than 7 days
         last = getattr(run_maintenance, "_last_sample", None)
         if last is None or (t - last).total_seconds() \
@@ -2573,10 +2729,42 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             except Exception:
                 pass
 
+    def recover_running_bots():
+        """VPS/backend reboot: restart bots DB says were running.
+        Restart policy is now "no", so Docker will not do this."""
+        for b in db.q("SELECT * FROM bots WHERE status='running'"):
+            try:
+                docker.set_restart_policy_no(b["container_name"])
+                state, _code = docker.state(b["container_name"])
+                if state == "running":
+                    continue
+                exp = parse_dt(b["expires_at"])
+                if exp and exp <= now():
+                    db.x("UPDATE bots SET status='suspended', "
+                         "suspend_reason='expired' WHERE id=?",
+                         (b["id"],))
+                    continue
+                if not startup_exists(b):
+                    db.x("UPDATE bots SET status='crashed', "
+                         "crash_stopped=1, last_crash_at=? WHERE id=?",
+                         (iso(now()), b["id"]))
+                    continue
+                docker.start(b["container_name"])
+                db.x("UPDATE bots SET started_at=? WHERE id=?",
+                     (iso(now()), b["id"]))
+                bus.publish(b["user_id"], "bot_status",
+                            {"bot_id": b["id"], "status": "running",
+                             "action": "recovered"})
+            except Exception:
+                pass
+
+    app.state.recover_running_bots = recover_running_bots
+
     @app.on_event("startup")
     async def startup():
         if cfg.jwt_secret == "dev-only-change-me":
             print("WARNING: JWT_SECRET not set, using dev secret")
+        await asyncio.to_thread(recover_running_bots)
         app.state.worker = asyncio.create_task(expiry_worker())
 
     return app

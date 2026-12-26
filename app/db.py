@@ -107,7 +107,11 @@ class DB:
                          ("restart_window_start", "TEXT"),
                          ("crash_stopped", "INTEGER NOT NULL DEFAULT 0"),
                          ("last_crash_at", "TEXT"),
-                         ("startup_file", "TEXT NOT NULL DEFAULT 'main.py'")],
+                         ("startup_file", "TEXT NOT NULL DEFAULT 'main.py'"),
+                         # 'admin' = renew blocked; 'expired' =
+                         # auto-suspend at expiry, renew allowed
+                         # for grace_days, then auto-delete.
+                         ("suspend_reason", "TEXT")],
             }
             for table, cols in adds.items():
                 have = {r[1] for r in self.conn.execute(
