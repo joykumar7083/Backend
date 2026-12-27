@@ -155,18 +155,28 @@ class RealDocker:
         # much bigger unpacked) overflow with "No space left on
         # device" even when the server disk quota is fine. Point
         # TMPDIR at the bot's disk volume instead and clean it up.
-        pip_install = (
-            "TMPDIR=/app/.pip-tmp pip install -q --no-cache-dir "
-            "--target /app/.packages -r ")
+        # Skip pip entirely when requirements.txt is unchanged since
+        # the last successful install (hash kept in .packages), so
+        # restarts are fast and log-free. --upgrade makes a changed
+        # requirements file replace old packages cleanly.
         cmd = (
-            f"cd {shlex.quote(start_dir)} && mkdir -p /app/.pip-tmp; "
-            "if [ -f requirements.txt ]; then "
-            f"{pip_install}requirements.txt "
-            "|| { rm -rf /app/.pip-tmp; exit 1; }; "
+            f"cd {shlex.quote(start_dir)} && "
+            "REQ=''; "
+            "if [ -f requirements.txt ]; then REQ=requirements.txt; "
             "elif [ -f /app/requirements.txt ]; then "
-            f"{pip_install}/app/requirements.txt "
-            "|| { rm -rf /app/.pip-tmp; exit 1; }; fi; "
-            "rm -rf /app/.pip-tmp; "
+            "REQ=/app/requirements.txt; fi; "
+            "if [ -n \"$REQ\" ]; then "
+            "HASH=$(python -c \"import hashlib,sys;"
+            "print(hashlib.sha256(open(sys.argv[1],'rb')"
+            ".read()).hexdigest())\" \"$REQ\"); "
+            "if [ \"$(cat /app/.packages/.req-hash 2>/dev/null)\" "
+            "!= \"$HASH\" ]; then "
+            "mkdir -p /app/.pip-tmp /app/.packages && "
+            "TMPDIR=/app/.pip-tmp pip install -q --no-cache-dir "
+            "--upgrade --target /app/.packages -r \"$REQ\" "
+            "|| { rm -rf /app/.pip-tmp; exit 1; }; "
+            "printf %s \"$HASH\" > /app/.packages/.req-hash; "
+            "rm -rf /app/.pip-tmp; fi; fi; "
             f"exec python -u {shlex.quote(startup_file.rsplit('/', 1)[-1])}")
         self._run([
             "create", "--name", name,
