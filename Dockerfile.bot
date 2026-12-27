@@ -1,0 +1,13 @@
+# Bot runtime image with ffmpeg, needed by voice-chat / media bots
+# (the stock python:3.12-slim image has no ffmpeg, so PyTgCalls
+# cannot stream audio).
+#
+# Build on the VPS once:
+#   docker build -f Dockerfile.bot -t yutahost-python-ffmpeg:latest .
+# Then set in the backend environment and restart the backend:
+#   BOT_DOCKER_IMAGE=yutahost-python-ffmpeg:latest
+FROM python:3.12-slim
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ffmpeg \
+    && rm -rf /var/lib/apt/lists/*

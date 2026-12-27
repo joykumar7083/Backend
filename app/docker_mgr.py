@@ -150,14 +150,23 @@ class RealDocker:
         # by the API; shlex.quote keeps it a single shell word anyway.
         start_dir = startup_file.rsplit("/", 1)[0] \
             if "/" in startup_file else "."
+        # pip unpacks wheels in TMPDIR. /tmp is a 64 MB tmpfs (see
+        # below), which large wheels such as ntgcalls (43 MB wheel,
+        # much bigger unpacked) overflow with "No space left on
+        # device" even when the server disk quota is fine. Point
+        # TMPDIR at the bot's disk volume instead and clean it up.
+        pip_install = (
+            "TMPDIR=/app/.pip-tmp pip install -q --no-cache-dir "
+            "--target /app/.packages -r ")
         cmd = (
-            f"cd {shlex.quote(start_dir)} && "
+            f"cd {shlex.quote(start_dir)} && mkdir -p /app/.pip-tmp; "
             "if [ -f requirements.txt ]; then "
-            "pip install -q --no-cache-dir --target /app/.packages "
-            "-r requirements.txt || exit 1; "
+            f"{pip_install}requirements.txt "
+            "|| { rm -rf /app/.pip-tmp; exit 1; }; "
             "elif [ -f /app/requirements.txt ]; then "
-            "pip install -q --no-cache-dir --target /app/.packages "
-            "-r /app/requirements.txt || exit 1; fi; "
+            f"{pip_install}/app/requirements.txt "
+            "|| { rm -rf /app/.pip-tmp; exit 1; }; fi; "
+            "rm -rf /app/.pip-tmp; "
             f"exec python -u {shlex.quote(startup_file.rsplit('/', 1)[-1])}")
         self._run([
             "create", "--name", name,
