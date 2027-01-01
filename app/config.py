@@ -39,6 +39,46 @@ class Config:
         "TELEGRAM_API_BASE", "https://api.telegram.org")
     github_api_base: str = os.environ.get(
         "GITHUB_API_BASE", "https://api.github.com")
+    # Web hosting (PHP/Laravel sites in isolated containers).
+    web_image: str = os.environ.get(
+        "WEB_DOCKER_IMAGE", "yutahost-php:latest")
+    web_network: str = os.environ.get("WEB_DOCKER_NETWORK", "bh-webs")
+    # Empty/unset = domain setup pending: websites and bot web
+    # ports still allocate a localhost port, but no public URL
+    # is claimed and no nginx proxy conf is written.
+    web_base_domain: str = os.environ.get("WEB_BASE_DOMAIN", "")
+    web_port_start: int = _int("WEB_PORT_START", 18000)
+    web_port_end: int = _int("WEB_PORT_END", 18199)
+    # Bot web port (Flask/FastAPI inside a bot container):
+    # one host port per bot, published on 127.0.0.1 only and
+    # proxied as <slug>.api.<WEB_BASE_DOMAIN>. Keep this range
+    # disjoint from the website range above and firewalled
+    # from the public internet (nginx is the public entry).
+    bot_web_port_start: int = _int("BOT_WEB_PORT_START", 19000)
+    bot_web_port_end: int = _int("BOT_WEB_PORT_END", 19199)
+    # Wildcard cert for *.api.<WEB_BASE_DOMAIN>. Separate from
+    # WEB_SSL_* (which covers *.<WEB_BASE_DOMAIN> websites)
+    # unless one cert carries both names as SANs.
+    bot_web_ssl_cert: str = os.environ.get("BOT_WEB_SSL_CERT", "")
+    bot_web_ssl_key: str = os.environ.get("BOT_WEB_SSL_KEY", "")
+    # Backend writes ONLY per-site proxy files into this dir.
+    # One-time VPS setup adds an nginx include for it (README);
+    # partner nginx sites are never edited by the backend.
+    nginx_sites_dir: str = os.environ.get(
+        "NGINX_SITES_DIR", "data/nginx-sites")
+    nginx_reload_cmd: str = os.environ.get("NGINX_RELOAD_CMD", "")
+    web_ssl_cert: str = os.environ.get("WEB_SSL_CERT", "")
+    web_ssl_key: str = os.environ.get("WEB_SSL_KEY", "")
+    # Per-site MySQL/MariaDB provisioning. Admin credentials live
+    # ONLY in server .env. Empty user/pass = not configured state.
+    mysql_admin_host: str = os.environ.get("MYSQL_ADMIN_HOST", "127.0.0.1")
+    mysql_admin_port: int = _int("MYSQL_ADMIN_PORT", 3306)
+    mysql_admin_user: str = os.environ.get("MYSQL_ADMIN_USER", "")
+    mysql_admin_password: str = os.environ.get(
+        "MYSQL_ADMIN_PASSWORD", "")
+    # Hostname site containers use to reach MariaDB.
+    mysql_public_host: str = os.environ.get(
+        "MYSQL_PUBLIC_HOST", "host.docker.internal")
 
 
 PLANS = {

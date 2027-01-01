@@ -111,7 +111,31 @@ class DB:
                          # 'admin' = renew blocked; 'expired' =
                          # auto-suspend at expiry, renew allowed
                          # for grace_days, then auto-delete.
-                         ("suspend_reason", "TEXT")],
+                         ("suspend_reason", "TEXT"),
+                         # Web hosting: websites share the bots
+                         # table so plan/renew/expiry/admin/file
+                         # manager systems are reused as-is.
+                         ("kind", "TEXT NOT NULL DEFAULT 'bot'"),
+                         ("subdomain", "TEXT"),
+                         ("host_port", "INTEGER"),
+                         ("docroot", "TEXT"),
+                         ("db_name", "TEXT"),
+                         ("db_user", "TEXT"),
+                         ("db_pass_enc", "TEXT"),
+                         # Bot web port: one allocated host port
+                         # (127.0.0.1 only) proxied to the bot's
+                         # container_port. *_applied records what
+                         # the current container was created with,
+                         # so a container_port change while running
+                         # can honestly report restart-required.
+                         ("web_port_enabled",
+                          "INTEGER NOT NULL DEFAULT 0"),
+                         ("web_port", "INTEGER"),
+                         ("container_port",
+                          "INTEGER NOT NULL DEFAULT 5000"),
+                         ("web_slug", "TEXT"),
+                         ("web_port_applied", "INTEGER"),
+                         ("container_port_applied", "INTEGER")],
             }
             for table, cols in adds.items():
                 have = {r[1] for r in self.conn.execute(
@@ -120,6 +144,17 @@ class DB:
                     if name not in have:
                         self.conn.execute(
                             f"ALTER TABLE {table} ADD COLUMN {name} {decl}")
+            # One bot web port / slug per bot, enforced by the DB
+            # as well as the allocator (partial indexes: NULLs
+            # for disabled bots and websites never collide).
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "idx_bots_web_port ON bots(web_port) "
+                "WHERE web_port IS NOT NULL")
+            self.conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS "
+                "idx_bots_web_slug ON bots(web_slug) "
+                "WHERE web_slug IS NOT NULL")
             self.conn.commit()
 
     def q(self, sql, args=()):

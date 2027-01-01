@@ -4,3 +4,4 @@ httpx>=0.27
 python-multipart>=0.0.9
 PyJWT>=2.9
 websockets>=12  # uvicorn WebSocket support (live logs + events)
+PyMySQL>=1.1  # per-site MySQL/MariaDB provisioning (web hosting)

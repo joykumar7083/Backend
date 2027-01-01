@@ -229,3 +229,151 @@ curl -X POST https://api.yourdomain.com/api/admin/app/update \
 (pubspec `version: x.y.z+CODE`). Force update only for breaking
 changes; every APK must use the same release signing key or
 Android refuses to install it over the old version.
+
+## Web hosting (PHP/Laravel, added 2026-12-31)
+
+Websites share the bots table (`kind='website'`), so wallet, plan,
+renew, expiry grace (suspend, renew within 2 days, then delete),
+admin suspend/delete/balance, file manager, env editor and logs
+are the existing systems. Each site runs `yutahost-php:latest`
+(PHP 8.3 + Apache + Composer, `Dockerfile.web`) in its own
+container on the `bh-webs` network (ICC off), plan RAM/CPU limits,
+published only on `127.0.0.1:<port>` (18000-18199). Laravel
+`public/` docroot is auto-detected on zip upload. The backend
+writes ONLY `<NGINX_SITES_DIR>/<subdomain>.conf` reverse-proxy
+files; it never edits partner nginx/Pterodactyl/php-fpm/MariaDB
+config, and reloads nginx only if `NGINX_RELOAD_CMD` is set.
+
+### One-time VPS setup (partner permission first)
+
+1. Partner permission + RAM share confirmed (shared VPS).
+2. Build the site image once:
+   `docker build -f Dockerfile.web -t yutahost-php:latest .`
+3. `pip install -r requirements.txt` (adds PyMySQL), set web
+   vars in server `.env` (see `.env.example`): `WEB_BASE_DOMAIN`,
+   `NGINX_SITES_DIR`, optional `MYSQL_ADMIN_USER/PASSWORD`
+   (dedicated admin user, never root, server `.env` only).
+   Without MySQL admin vars the app shows a clear
+   not-configured state; no fake database.
+4. DNS: wildcard `*.sites.<domain>` A record to the VPS IP
+   (DuckDNS wildcard needs the domain's own DNS; a real domain
+   is recommended before selling web hosting).
+5. Nginx one-time include (partner-approved): add
+   `include /opt/bot-hosting/data/nginx-sites/*.conf;` inside the
+   http block, `nginx -t`, reload. Then set
+   `NGINX_RELOAD_CMD=nginx -t && nginx -s reload` in `.env`.
+   Until then proxy files are written but not served.
+6. SSL: wildcard certificate for `*.sites.<domain>` via certbot
+   DNS challenge; set `WEB_SSL_CERT`/`WEB_SSL_KEY` in `.env` and
+   restart backend. New sites then get HTTPS + HTTP redirect.
+   Existing site confs regenerate on next create/delete cycle or
+   by re-saving; custom domains/auto-SSL are deferred.
+7. MariaDB: site containers reach it via
+   `host.docker.internal:3306`; MariaDB must listen on the Docker
+   bridge gateway (bind-address) and the per-site user is created
+   as `'yh_<id>'@'%'` with rights only on its own database.
+   Firewall 3306 from the public internet.
+8. Restart backend, create a test website from the app, upload a
+   PHP zip, start it, open the subdomain.
+
+Deferred: email hosting, DNS zone editor, custom domain +
+auto-SSL, cron/queue UI, backup schedule.
+
+## Bot web port (Flask/FastAPI API in a bot)
+
+A bot (not a website) can expose one HTTP port from its
+container, e.g. a Flask/FastAPI app running beside/along the
+bot code:
+
+- `POST /api/bots/{id}/web-port` with
+  `{"enabled": true, "container_port": 5000}`
+  (`container_port` optional when disabling, default 5000,
+  valid 1024-65535, otherwise 400). Owner-only (other users
+  get 404); websites get a clear 400.
+- Bot JSON gains `web_port_enabled`, `web_port` (allocated
+  host port or null), `container_port`, `web_url` (or null),
+  `web_domain_pending`, plus `web_slug` and
+  `web_port_restart_required`.
+- Enable allocates one unique host port from
+  `BOT_WEB_PORT_START`..`BOT_WEB_PORT_END` (default
+  19000-19199, persisted in SQLite with a unique index;
+  exhaustion is a clear 503), publishes it **only** as
+  `127.0.0.1:<web_port>:<container_port>`, injects
+  `PORT=<container_port>` into the container (overriding any
+  user-set `PORT` env var), and writes
+  `<NGINX_SITES_DIR>/<slug>.api.conf` proxying
+  `<slug>.api.<WEB_BASE_DOMAIN>` to it (WebSocket upgrade
+  headers included). The slug is sanitized, stable per bot,
+  and suffixed from the bot id so names cannot collide with
+  each other or with website subdomains. Nginx reload runs
+  only if `NGINX_RELOAD_CMD` is set. HTTPS + HTTP redirect
+  only if `BOT_WEB_SSL_CERT`/`BOT_WEB_SSL_KEY` are set.
+- If `WEB_BASE_DOMAIN` is unset/invalid: the port is still
+  allocated and published on localhost, but `web_url` is
+  null, `web_domain_pending` is true, and no proxy conf is
+  written. No fake live URL. Setting the domain later and
+  restarting the bot writes the conf.
+- The bot's own code must listen on `0.0.0.0:$PORT` inside
+  the container (binding `127.0.0.1` inside the container is
+  not reachable through the published port), e.g. Flask
+  `app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))`
+  or uvicorn `uvicorn.run(app, host="0.0.0.0", port=int(os.environ.get("PORT", 5000)))`.
+- Changing `container_port` while the bot is **running**
+  only saves it (`web_port_restart_required: true`, said in
+  the response): the running container keeps its old `PORT`
+  until the next manual/scheduled restart, which recreates
+  the container with the same allocated host port. Enabling
+  on a running bot recreates + restarts it immediately
+  (brief downtime, container logs reset). Start/restart
+  always keeps the same allocation and republishes it.
+- Disable frees the host port, removes the proxy conf, and
+  recreates the container without the published port (so the
+  freed port is really released before reuse). Delete, bulk
+  delete, admin delete and expiry-delete (after the 2-day
+  grace; allocation is kept during grace so renew restores
+  the same URL/port) do the same cleanup. Clone does not
+  copy the allocation; the clone enables its own.
+- Security: raw ports are localhost-only (never open
+  19000-19199 in the firewall; nginx on 80/443 is the only
+  public entry), one port per bot, container RAM/CPU/pids
+  limits, `--cap-drop ALL` and `no-new-privileges` unchanged,
+  slug/domain validated before they reach an nginx conf, conf
+  filenames cannot escape `NGINX_SITES_DIR`. This is HTTP/
+  WebSocket proxying only, not raw public TCP/UDP.
+
+### VPS deploy steps for bot web port
+
+1. Partner permission + RAM/port share confirmed (shared
+   VPS). The range is localhost-only, but 200 allocated ports
+   and public API traffic still go through the shared IP.
+2. Pull the backend, `pip install -r requirements.txt` (no
+   new dependencies for this feature; DB columns/indexes are
+   added by the automatic migration on startup). No bot image
+   rebuild is needed. Restart the backend service and check
+   `curl http://127.0.0.1:8787/health`.
+3. Server `.env`: set `BOT_WEB_PORT_START`/`BOT_WEB_PORT_END`
+   if the defaults clash with anything on the box
+   (`ss -tlnp`), keep them disjoint from the website range,
+   and confirm the firewall does **not** expose them.
+4. DNS: wildcard `*.api.<WEB_BASE_DOMAIN>` A record to the
+   VPS IP. Note the nesting: if `WEB_BASE_DOMAIN` is
+   `sites.example.com`, bot APIs are
+   `<slug>.api.sites.example.com` and the wildcard is
+   `*.api.sites.example.com` (separate from the websites'
+   `*.sites.example.com`). DuckDNS wildcard support is
+   limited; a real domain is recommended before selling.
+5. Nginx: the same one-time partner-approved include as
+   websites (`include /opt/bot-hosting/data/nginx-sites/*.conf;`
+   in the http block) already covers `<slug>.api.conf`
+   files; do not add a second include. `nginx -t`, reload,
+   then set `NGINX_RELOAD_CMD` in `.env` if not already set.
+6. SSL: wildcard certificate for `*.api.<WEB_BASE_DOMAIN>`
+   via certbot DNS challenge; set `BOT_WEB_SSL_CERT`/
+   `BOT_WEB_SSL_KEY` in `.env` and restart the backend.
+   Existing enabled bots pick up HTTPS on their next restart
+   (conf is re-synced) or by toggling the web port.
+7. Smoke test: enable web port on a test bot whose code
+   listens on `0.0.0.0:$PORT`, start it, check
+   `curl http://127.0.0.1:<web_port>/` on the VPS, then open
+   the `web_url` from outside. Disable it and confirm the
+   URL stops answering and the port can be reallocated.

@@ -1,0 +1,22 @@
+# PHP/Laravel site runtime for YutaHost web hosting.
+# Build once on the VPS:
+#   docker build -f Dockerfile.web -t yutahost-php:latest .
+# Each website runs this image in its own isolated container with
+# RAM/CPU limits; code is mounted at /var/www/html.
+FROM php:8.3-apache
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      git unzip libzip-dev libpng-dev libonig-dev libxml2-dev \
+      libcurl4-openssl-dev default-mysql-client \
+ && docker-php-ext-install pdo_mysql mysqli mbstring bcmath zip gd \
+      exif pcntl sockets \
+ && a2enmod rewrite headers \
+ && rm -rf /var/lib/apt/lists/*
+COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
+# Laravel needs writable storage/bootstrap cache; entrypoint fixes
+# ownership of those dirs only, code stays owned by the host user.
+RUN printf '%s\n' '#!/bin/sh' \
+  'mkdir -p /var/www/html/storage/framework/cache/data /var/www/html/storage/framework/sessions /var/www/html/storage/framework/views /var/www/html/storage/logs /var/www/html/bootstrap/cache' \
+  'chown -R www-data:www-data /var/www/html/storage /var/www/html/bootstrap/cache 2>/dev/null || true' \
+  'exec apache2-foreground' > /usr/local/bin/yutahost-web-entry \
+ && chmod +x /usr/local/bin/yutahost-web-entry
+CMD ["yutahost-web-entry"]

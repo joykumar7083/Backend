@@ -1,6 +1,7 @@
 """Docker via CLI subprocess. Fake mode for tests / no-docker dev.
 
-Only ever touches containers named bh-bot-* on our own network.
+Only ever touches containers named bh-bot-*/bh-web-* on our own
+networks.
 Never lists/stops/removes anything else (partner's Pterodactyl
 containers on the shared VPS must not be touched).
 """
@@ -62,10 +63,36 @@ class FakeDocker:
     def ensure_network(self):
         pass
 
-    def create(self, name, code_dir, env_file, plan, startup_file="main.py"):
-        self.containers[name] = {"state": "created", "exit_code": 0,
-                                 "startup_file": startup_file,
-                                 "logs": "fake container created\n"}
+    def create(self, name, code_dir, env_file, plan, startup_file="main.py",
+               web_host_port=None, container_port=None):
+        published = []
+        port_env = None
+        if web_host_port is not None and container_port is not None:
+            published = [f"127.0.0.1:{int(web_host_port)}:"
+                         f"{int(container_port)}"]
+            port_env = str(int(container_port))
+        self.containers[name] = {
+            "state": "created", "exit_code": 0,
+            "startup_file": startup_file,
+            "web_host_port": web_host_port,
+            "container_port": container_port,
+            "published_ports": published,
+            "port_env": port_env,
+            "logs": "fake container created\n"}
+
+    def create_web(self, name, code_dir, env_file, plan, host_port,
+                   docroot=""):
+        self.containers[name] = {
+            "state": "created", "exit_code": 0, "kind": "website",
+            "host_port": host_port, "docroot": docroot,
+            "logs": "fake website container created\n"}
+
+    def exec(self, name, args, timeout=300):
+        c = self.containers.get(name)
+        if not c or c.get("state") != "running":
+            raise DockerError("Container is not running")
+        c["logs"] += "exec: " + " ".join(args) + "\n"
+        return "fake exec ok: " + " ".join(args)
 
     def start(self, name):
         c = self.containers.setdefault(name, {"logs": ""})
@@ -117,9 +144,13 @@ class FakeDocker:
 
 
 class RealDocker:
-    def __init__(self, image="python:3.12-slim", network="bh-bots"):
+    def __init__(self, image="python:3.12-slim", network="bh-bots",
+                 web_image="yutahost-php:latest",
+                 web_network="bh-webs"):
         self.image = image
         self.network = network
+        self.web_image = web_image
+        self.web_network = web_network
 
     def _run(self, args, timeout=60):
         try:
@@ -133,16 +164,71 @@ class RealDocker:
             raise DockerError((r.stderr or r.stdout).strip()[:500])
         return r.stdout
 
-    def ensure_network(self):
-        r = subprocess.run(["docker", "network", "inspect", self.network],
+    def ensure_network(self, network=None):
+        network = network or self.network
+        r = subprocess.run(["docker", "network", "inspect", network],
                            capture_output=True, text=True)
         if r.returncode != 0:
-            # icc=false: bot containers cannot talk to each other.
+            # icc=false: containers cannot talk to each other.
             self._run(["network", "create", "--opt",
                        "com.docker.network.bridge.enable_icc=false",
-                       self.network])
+                       network])
 
-    def create(self, name, code_dir, env_file, plan, startup_file="main.py"):
+    def create_web(self, name, code_dir, env_file, plan, host_port,
+                   docroot=""):
+        """PHP/Apache site container. Published ONLY on
+        127.0.0.1:host_port; host nginx reverse-proxies the
+        subdomain to it. Docroot is code root or code/public
+        (Laravel)."""
+        self.ensure_network(self.web_network)
+        subprocess.run(["docker", "rm", "-f", name], capture_output=True)
+        docroot_env = "/var/www/html" + (
+            "/" + docroot.strip("/") if docroot else "")
+        self._run([
+            "create", "--name", name,
+            "--network", self.web_network,
+            "--memory", f"{plan['ram_mb']}m",
+            "--memory-swap", f"{plan['ram_mb']}m",
+            "--cpus", str(plan["cpus"]),
+            "--pids-limit", "256",
+            "--cap-drop", "ALL",
+            "--cap-add", "NET_BIND_SERVICE",
+            "--cap-add", "CHOWN",
+            "--cap-add", "SETUID",
+            "--cap-add", "SETGID",
+            "--security-opt", "no-new-privileges",
+            "--restart", "no",
+            "--log-driver", "json-file",
+            "--log-opt", "max-size=5m", "--log-opt", "max-file=2",
+            "--env-file", env_file,
+            "-e", f"APACHE_DOCUMENT_ROOT={docroot_env}",
+            "--add-host", "host.docker.internal:host-gateway",
+            "-p", f"127.0.0.1:{int(host_port)}:80",
+            "-v", f"{code_dir}:/var/www/html",
+            "-w", "/var/www/html",
+            self.web_image,
+        ], timeout=180)
+    def exec(self, name, args, timeout=300):
+        return self._run(["exec", name] + list(args), timeout=timeout)
+
+    def create(self, name, code_dir, env_file, plan, startup_file="main.py",
+               web_host_port=None, container_port=None):
+        # Bot web port: publish ONLY on 127.0.0.1 (host nginx is
+        # the public entry; the raw port must never be reachable
+        # from the internet) and inject PORT so Flask/FastAPI
+        # code can listen on it. The -e comes after --env-file
+        # so the allocated container port wins over any PORT the
+        # user set in the env editor. All limits/cap-drop/
+        # no-new-privileges below stay exactly as for other bots.
+        publish = []
+        if web_host_port is not None and container_port is not None:
+            host_port = int(web_host_port)
+            c_port = int(container_port)
+            if not (1024 <= host_port <= 65535
+                    and 1024 <= c_port <= 65535):
+                raise DockerError("Invalid web port")
+            publish = ["-p", f"127.0.0.1:{host_port}:{c_port}",
+                       "-e", f"PORT={c_port}"]
         self.ensure_network()
         subprocess.run(["docker", "rm", "-f", name], capture_output=True)
         # Install requirements.txt (root, or beside the startup file)
@@ -197,6 +283,7 @@ class RealDocker:
             "--env-file", env_file,
             "-e", "PYTHONPATH=/app/.packages",
             "-e", "PYTHONDONTWRITEBYTECODE=1",
+        ] + publish + [
             "-v", f"{code_dir}:/app",
             "-w", "/app",
             self.image, "sh", "-c", cmd,
@@ -286,4 +373,8 @@ def _to_mb(s):
 def make_docker(cfg):
     if cfg.docker_mode == "fake":
         return FakeDocker()
-    return RealDocker(cfg.docker_image, cfg.docker_network)
+    return RealDocker(cfg.docker_image, cfg.docker_network,
+                      web_image=getattr(cfg, "web_image",
+                                        "yutahost-php:latest"),
+                      web_network=getattr(cfg, "web_network",
+                                          "bh-webs"))

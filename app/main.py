@@ -6,6 +6,7 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import time
 import zipfile
 from datetime import datetime, timedelta, timezone
@@ -20,7 +21,7 @@ from .config import PLANS, Config
 from .db import DB
 from .docker_mgr import DockerError, make_docker
 from .realtime import EventBus
-from . import supportkori
+from . import supportkori, webhosting
 
 
 def now():
@@ -59,6 +60,18 @@ class CreateEmptyIn(BaseModel):
     name: str
 
 
+class WebPortIn(BaseModel):
+    # Typed loosely on purpose: the endpoint validates manually
+    # so a bad container_port is a clear 400 (contract), not a
+    # framework 422. container_port is optional when disabling.
+    enabled: object = None
+    container_port: object = None
+
+
+class DotEnvIn(BaseModel):
+    content: str = "" 
+
+
 class OrderIn(BaseModel):
     plan_id: str | None = None
     amount: int | None = None
@@ -68,10 +81,11 @@ class OrderIn(BaseModel):
 
 
 def create_app(cfg=None, docker=None, sk_transport=None,
-               tg_transport=None, gh_transport=None):
+               tg_transport=None, gh_transport=None, db_admin=None):
     cfg = cfg or Config()
     db = DB(cfg.db_path)
     docker = docker or make_docker(cfg)
+    db_admin = db_admin or webhosting.MysqlDbAdmin(cfg)
     app = FastAPI(title="Bot Hosting Backend")
     app.state.cfg, app.state.db, app.state.docker = cfg, db, docker
     bus = EventBus()  # in-process; single uvicorn worker only
@@ -194,6 +208,114 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         return bool(u["plan_expires_at"] and
                     u["plan_expires_at"] > iso(now()))
 
+    # ---- bot web port (Flask/FastAPI in a bot container) ----
+    def row_val(b, key, default=None):
+        return b[key] if key in b.keys() else default
+
+    def web_base_domain():
+        return webhosting.normalize_base_domain(cfg.web_base_domain)
+
+    def bot_web_fields(b):
+        """Contract fields for bot JSON. web_url is only claimed
+        when WEB_BASE_DOMAIN is set (valid) and the port is
+        enabled; otherwise web_domain_pending says so honestly
+        and the port is localhost-only."""
+        enabled = bool(row_val(b, "web_port_enabled", 0))
+        container_port = row_val(b, "container_port", 5000) or 5000
+        slug = row_val(b, "web_slug")
+        base = web_base_domain()
+        web_url = None
+        if enabled and slug and base and row_val(b, "web_port"):
+            web_url = webhosting.bot_api_url(
+                slug, base,
+                ssl=bool(getattr(cfg, "bot_web_ssl_cert", "")
+                         and getattr(cfg, "bot_web_ssl_key", "")))
+        desired = (row_val(b, "web_port"), container_port) \
+            if enabled else (None, None)
+        applied = (row_val(b, "web_port_applied"),
+                   row_val(b, "container_port_applied"))
+        return {
+            "web_port_enabled": enabled,
+            "web_port": row_val(b, "web_port") if enabled else None,
+            "container_port": int(container_port),
+            "web_url": web_url,
+            "web_domain_pending": bool(enabled and not web_url),
+            "web_slug": slug,
+            # True when the saved config differs from what the
+            # current container was created with (e.g. container
+            # port changed while running): a manual restart
+            # recreates the container and applies it.
+            "web_port_restart_required": desired != applied,
+        }
+
+    def ensure_web_slug(b):
+        slug = row_val(b, "web_slug")
+        if slug and webhosting._valid_slug(slug):
+            return slug
+        base_slug = webhosting.bot_api_slug(b["name"], b["id"])
+        slug, n = base_slug, 2
+        while True:
+            clash = db.one(
+                "SELECT id FROM bots WHERE web_slug=? AND id<>?",
+                (slug, b["id"]))
+            if not clash:
+                break
+            slug = f"{base_slug}-{n}"[:63].strip("-")
+            n += 1
+        db.x("UPDATE bots SET web_slug=? WHERE id=?", (slug, b["id"]))
+        return slug
+
+    def allocate_web_port():
+        """First free host port in BOT_WEB_PORT_START..END.
+        Website host_ports count as used too, so overlapping
+        ranges in .env still cannot double-allocate."""
+        start = int(getattr(cfg, "bot_web_port_start", 19000))
+        end = int(getattr(cfg, "bot_web_port_end", 19199))
+        if not (1024 <= start <= end <= 65535):
+            raise HTTPException(
+                503, "Bot web port range is misconfigured on the "
+                     "server (BOT_WEB_PORT_START/BOT_WEB_PORT_END).")
+        used = {r["web_port"] for r in db.q(
+            "SELECT web_port FROM bots WHERE web_port IS NOT NULL")}
+        used |= {r["host_port"] for r in db.q(
+            "SELECT host_port FROM bots WHERE host_port IS NOT NULL")}
+        for port in range(start, end + 1):
+            if port not in used:
+                return port
+        raise HTTPException(
+            503, "No free web port available right now. "
+                 "Try again later or contact support.")
+
+    def sync_bot_api_proxy(b):
+        """Write/remove the bot API nginx conf to match DB state.
+        Reloads only if NGINX_RELOAD_CMD is set. Returns an
+        honest proxy message for the app."""
+        fields = bot_web_fields(b)
+        slug = fields["web_slug"]
+        if not fields["web_port_enabled"]:
+            if slug:
+                webhosting.remove_bot_api_nginx_conf(
+                    cfg.nginx_sites_dir, slug)
+                _att, _ok, msg = webhosting.reload_nginx(
+                    cfg.nginx_reload_cmd)
+                return msg
+            return "Web port disabled."
+        if not web_base_domain():
+            # Pending domain: never leave a stale public conf.
+            if slug:
+                webhosting.remove_bot_api_nginx_conf(
+                    cfg.nginx_sites_dir, slug)
+            return ("Domain setup pending: WEB_BASE_DOMAIN is not "
+                    "set on the server, so there is no public URL "
+                    "yet. The port is allocated on 127.0.0.1 only.")
+        webhosting.write_bot_api_nginx_conf(
+            cfg.nginx_sites_dir, slug, web_base_domain(),
+            fields["web_port"],
+            getattr(cfg, "bot_web_ssl_cert", ""),
+            getattr(cfg, "bot_web_ssl_key", ""))
+        _att, _ok, msg = webhosting.reload_nginx(cfg.nginx_reload_cmd)
+        return msg
+
     def bot_json(b, with_stats=False):
         plan = PLANS[b["plan_id"]]
         status = b["status"]
@@ -238,7 +360,25 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                               if status == "suspended"
                               and "suspend_reason" in b.keys()
                               and b["suspend_reason"] == "expired"
-                              and parse_dt(b["expires_at"]) else None)}
+                              and parse_dt(b["expires_at"]) else None),
+                "kind": (b["kind"] if "kind" in b.keys() else "bot")
+                        or "bot",
+                "subdomain": (b["subdomain"]
+                              if "subdomain" in b.keys() else None),
+                "url": (webhosting.site_url(
+                    b["subdomain"], cfg.web_base_domain,
+                    ssl=bool(cfg.web_ssl_cert and cfg.web_ssl_key))
+                    if "subdomain" in b.keys() and b["subdomain"]
+                    else None),
+                "docroot": (b["docroot"]
+                            if "docroot" in b.keys() else None),
+                "db_name": (b["db_name"]
+                            if "db_name" in b.keys() else None),
+                "db_user": (b["db_user"]
+                            if "db_user" in b.keys() else None),
+                "db_configured": bool(cfg.mysql_admin_user
+                                      and cfg.mysql_admin_password)
+                } | bot_web_fields(b)
 
     def own_bot(bot_id, u):
         b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
@@ -264,7 +404,27 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         return (b["startup_file"] if "startup_file" in b.keys()
                 else None) or "main.py"
 
+    def is_website(b):
+        return ((b["kind"] if "kind" in b.keys() else "bot")
+                == "website")
+
+    def own_website(bot_id, u):
+        b = own_bot(bot_id, u)
+        if not is_website(b):
+            raise HTTPException(404, "Website not found")
+        return b
+
+    def detect_docroot(code):
+        if os.path.isfile(os.path.join(code, "public", "index.php")):
+            return "public"
+        return ""
+
     def startup_exists(b):
+        if is_website(b):
+            code = code_dir(b["id"])
+            return any(os.path.isfile(os.path.join(code, rel))
+                       for rel in ("public/index.php", "index.php",
+                                   "index.html"))
         try:
             dest, _ = safe_code_path(b["id"], startup_file_of(b))
         except HTTPException:
@@ -466,26 +626,49 @@ def create_app(cfg=None, docker=None, sk_transport=None,
              (json.dumps({k: "***" for k in env_vars}), bot_id))
         return env_file
 
-    def recreate_container(b, plan=None):
-        """Recreate container (new limits/env), preserving run state."""
+    def recreate_container(b, plan=None, preserve_running=True):
+        """Recreate container (new limits/env/web port), preserving
+        run state unless preserve_running=False (caller starts it).
+        For bots this is the moment the saved web-port config is
+        applied: the container is created publishing
+        127.0.0.1:web_port:container_port with PORT injected, or
+        with no published port when disabled. *_applied columns
+        record exactly what was created."""
         plan = plan or PLANS[b["plan_id"]]
         was_running = b["status"] == "running"
         docker.remove(b["container_name"])
         env_file = os.path.join(bot_dir(b["id"]), "env")
         if not os.path.exists(env_file):
             write_env(b["id"], read_env(b["id"]))
-        docker.create(b["container_name"],
-                      os.path.abspath(code_dir(b["id"])),
-                      os.path.abspath(env_file), plan,
-                      startup_file=(b["startup_file"] if "startup_file" in b.keys() else None) or "main.py")
-        if was_running and b["status"] != "suspended" \
+        if is_website(b):
+            docker.create_web(b["container_name"],
+                              os.path.abspath(code_dir(b["id"])),
+                              os.path.abspath(env_file), plan,
+                              b["host_port"], b["docroot"] or "")
+        else:
+            fields = bot_web_fields(b)
+            host_port = fields["web_port"] \
+                if fields["web_port_enabled"] else None
+            c_port = fields["container_port"] if host_port else None
+            docker.create(b["container_name"],
+                          os.path.abspath(code_dir(b["id"])),
+                          os.path.abspath(env_file), plan,
+                          startup_file=(b["startup_file"] if "startup_file" in b.keys() else None) or "main.py",
+                          web_host_port=host_port,
+                          container_port=c_port)
+            db.x("UPDATE bots SET web_port_applied=?, "
+                 "container_port_applied=? WHERE id=?",
+                 (host_port, c_port, b["id"]))
+        if preserve_running and was_running \
+                and b["status"] != "suspended" \
                 and startup_exists(b):
             docker.start(b["container_name"])
             db.x("UPDATE bots SET status='running', started_at=? WHERE id=?",
                  (iso(now()), b["id"]))
         elif b["status"] != "suspended":
             db.x("UPDATE bots SET status=? WHERE id=?",
-                 ("crashed" if was_running else "stopped", b["id"]))
+                 ("crashed" if preserve_running and was_running
+                  else "stopped", b["id"]))
 
     def referral_commission(o):
         if o["purpose"] not in ("plan", "renew", "upgrade"):
@@ -754,8 +937,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     # ---- bots ----
     @app.get("/api/bots")
     def list_bots(u=Depends(current_user)):
-        rows = db.q("SELECT * FROM bots WHERE user_id=? ORDER BY created_at DESC",
-                    (u["id"],))
+        rows = db.q("SELECT * FROM bots WHERE user_id=? AND COALESCE(kind,'bot')='bot' "
+                    "ORDER BY created_at DESC", (u["id"],))
         return {"bots": [bot_json(b, with_stats=True) for b in rows]}
 
     @app.post("/api/bots")
@@ -885,6 +1068,313 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                      "action": "created"})
         return {"bot": bot_json(b)}
 
+
+    # ---- websites (PHP/Laravel web hosting) ----
+    # Websites share the bots table (kind='website') so wallet,
+    # plan, renew, expiry grace, admin suspend/delete, file
+    # manager, env editor and logs are the existing systems.
+    @app.get("/api/websites")
+    def list_websites(u=Depends(current_user)):
+        rows = db.q("SELECT * FROM bots WHERE user_id=? AND "
+                    "kind='website' ORDER BY created_at DESC",
+                    (u["id"],))
+        return {"websites": [bot_json(b, with_stats=True)
+                             for b in rows],
+                "base_domain": web_base_domain(),
+                "db_configured": bool(cfg.mysql_admin_user
+                                      and cfg.mysql_admin_password)}
+
+    @app.post("/api/websites/create")
+    def create_website(body: CreateEmptyIn,
+                       u=Depends(current_user)):
+        name = (body.name or "").strip()[:60]
+        if not name:
+            raise HTTPException(400, "Website name is required")
+        if not (plan_active(u) and u["plan_id"] in PLANS):
+            raise HTTPException(
+                402, "Buy a plan first to create a website")
+        plan = PLANS[u["plan_id"]]
+        total = db.one("SELECT COUNT(*) c FROM bots")["c"]
+        if total >= cfg.max_bots:
+            raise HTTPException(503, "Server full, new sites paused")
+        used_ports = {r["host_port"] for r in db.q(
+            "SELECT host_port FROM bots WHERE host_port IS NOT NULL")}
+        # Bot web ports share the host: never double-allocate
+        # even if the configured ranges overlap.
+        used_ports |= {r["web_port"] for r in db.q(
+            "SELECT web_port FROM bots WHERE web_port IS NOT NULL")}
+        host_port = next(
+            (p for p in range(cfg.web_port_start,
+                              cfg.web_port_end + 1)
+             if p not in used_ports), None)
+        if host_port is None:
+            raise HTTPException(503, "No free website port")
+        base_slug = webhosting.slugify_subdomain(name)
+        subdomain, n = base_slug, 2
+        while db.one("SELECT id FROM bots WHERE subdomain=?",
+                     (subdomain,)):
+            subdomain = f"{base_slug}-{n}"[:45]
+            n += 1
+        site_id = "web_" + secrets.token_hex(6)
+        os.makedirs(code_dir(site_id), exist_ok=True)
+        with open(os.path.join(code_dir(site_id), "index.php"),
+                  "w") as fh:
+            fh.write("<?php echo 'Your YutaHost website is "
+                     "ready. Upload your PHP/Laravel zip in "
+                     "Files.';")
+        env_file = write_env(site_id, {})
+        container = f"bh-{site_id}"
+        try:
+            docker.create_web(container,
+                              os.path.abspath(code_dir(site_id)),
+                              os.path.abspath(env_file), plan,
+                              host_port, "")
+        except DockerError as e:
+            shutil.rmtree(bot_dir(site_id), ignore_errors=True)
+            raise HTTPException(
+                502, f"Website container create failed: {e}")
+        db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
+             "container_name,env_json,expires_at,startup_file,kind,"
+             "subdomain,host_port,docroot) "
+             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             (site_id, u["id"], name, u["plan_id"], "stopped",
+              container, "{}", u["plan_expires_at"], "index.php",
+              "website", subdomain, host_port, ""))
+        if web_base_domain():
+            webhosting.write_nginx_conf(
+                cfg.nginx_sites_dir, subdomain, web_base_domain(),
+                host_port, cfg.web_ssl_cert, cfg.web_ssl_key)
+            _att, _ok, proxy_msg = webhosting.reload_nginx(
+                cfg.nginx_reload_cmd)
+        else:
+            proxy_msg = ("Domain setup pending: WEB_BASE_DOMAIN "
+                         "is not set on the server, so there is "
+                         "no public URL yet. The site port is "
+                         "allocated on 127.0.0.1 only.")
+        b = db.one("SELECT * FROM bots WHERE id=?", (site_id,))
+        bus.publish(u["id"], "bot_status",
+                    {"bot_id": site_id, "status": "stopped",
+                     "action": "created"})
+        return {"website": bot_json(b), "proxy_message": proxy_msg}
+
+    @app.post("/api/websites/{site_id}/start")
+    def start_website(site_id: str, u=Depends(current_user)):
+        own_website(site_id, u)
+        return _bot_action(site_id, u, "start")
+
+    @app.post("/api/websites/{site_id}/stop")
+    def stop_website(site_id: str, u=Depends(current_user)):
+        own_website(site_id, u)
+        return _bot_action(site_id, u, "stop")
+
+    @app.post("/api/websites/{site_id}/restart")
+    def restart_website(site_id: str, u=Depends(current_user)):
+        own_website(site_id, u)
+        return _bot_action(site_id, u, "restart")
+
+    @app.delete("/api/websites/{site_id}")
+    def delete_website(site_id: str, u=Depends(current_user)):
+        b = own_website(site_id, u)
+        delete_bot_record(b)
+        bus.publish(u["id"], "bot_status",
+                    {"bot_id": site_id, "status": "deleted",
+                     "action": "delete"})
+        return {"ok": True}
+
+    @app.post("/api/websites/{site_id}/upload-zip")
+    async def upload_website_zip(site_id: str,
+                                 file: UploadFile = File(...),
+                                 u=Depends(current_user)):
+        b = own_website(site_id, u)
+        if b["status"] == "suspended":
+            raise HTTPException(403, "Website is suspended")
+        if not (file.filename or "").lower().endswith(".zip"):
+            raise HTTPException(400, "Upload a .zip file")
+        data = await file.read()
+        if len(data) > cfg.max_upload_mb * 1024 * 1024:
+            raise HTTPException(
+                400, f"File too big, max {cfg.max_upload_mb} MB")
+        plan = PLANS[b["plan_id"]]
+        tmp = os.path.join(bot_dir(site_id), "upload_tmp")
+        shutil.rmtree(tmp, ignore_errors=True)
+        os.makedirs(tmp, exist_ok=True)
+        try:
+            _extract_zip(data, tmp, plan["disk_gb"])
+            # Zip made from a folder (mysite/public/index.php):
+            # strip the single top folder when it holds the site.
+            entries = os.listdir(tmp)
+            if len(entries) == 1 and os.path.isdir(
+                    os.path.join(tmp, entries[0])):
+                top = os.path.join(tmp, entries[0])
+                if any(os.path.isfile(os.path.join(top, rel))
+                       for rel in ("index.php", "index.html",
+                                   "public/index.php", "artisan",
+                                   "composer.json")):
+                    for entry in os.listdir(top):
+                        shutil.move(os.path.join(top, entry),
+                                    os.path.join(tmp, entry))
+                    os.rmdir(top)
+            if not any(os.path.isfile(os.path.join(tmp, rel))
+                       for rel in ("index.php", "index.html",
+                                   "public/index.php")):
+                raise HTTPException(
+                    400, "Zip has no index.php or "
+                         "public/index.php. Zip your site folder "
+                         "contents and try again.")
+            code = code_dir(site_id)
+            keep_env = None
+            env_path = os.path.join(code, ".env")
+            if os.path.isfile(env_path) and not os.path.isfile(
+                    os.path.join(tmp, ".env")):
+                with open(env_path, "rb") as fh:
+                    keep_env = fh.read()
+            for entry in os.listdir(code):
+                path = os.path.join(code, entry)
+                if os.path.isdir(path):
+                    shutil.rmtree(path, ignore_errors=True)
+                else:
+                    os.remove(path)
+            for entry in os.listdir(tmp):
+                shutil.move(os.path.join(tmp, entry),
+                            os.path.join(code, entry))
+            if keep_env is not None:
+                with open(env_path, "wb") as fh:
+                    fh.write(keep_env)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        docroot = detect_docroot(code_dir(site_id))
+        if docroot != (b["docroot"] or ""):
+            db.x("UPDATE bots SET docroot=? WHERE id=?",
+                 (docroot, site_id))
+            b = db.one("SELECT * FROM bots WHERE id=?", (site_id,))
+            try:
+                recreate_container(b)
+            except DockerError as e:
+                raise HTTPException(
+                    502, "Files uploaded but container recreate "
+                         f"failed: {e}")
+        b = db.one("SELECT * FROM bots WHERE id=?", (site_id,))
+        return {"ok": True, "website": bot_json(b),
+                "docroot": docroot or "root"}
+
+    def db_details(b, include_password=False):
+        configured = bool(cfg.mysql_admin_user
+                          and cfg.mysql_admin_password)
+        out = {"configured": configured,
+               "exists": bool(b["db_name"]),
+               "db_name": b["db_name"], "db_user": b["db_user"],
+               "db_host": cfg.mysql_public_host,
+               "db_port": cfg.mysql_admin_port}
+        if include_password and b["db_pass_enc"]:
+            out["db_password"] = webhosting.decrypt_secret(
+                cfg.jwt_secret, b["db_pass_enc"])
+        if not configured:
+            out["message"] = (
+                "Database server is not configured on the "
+                "backend yet. Ask admin to set MYSQL_ADMIN_USER "
+                "and MYSQL_ADMIN_PASSWORD in server .env.")
+        return out
+
+    @app.get("/api/websites/{site_id}/database")
+    def website_database(site_id: str, u=Depends(current_user)):
+        return db_details(own_website(site_id, u),
+                          include_password=True)
+
+    @app.post("/api/websites/{site_id}/database")
+    def create_website_database(site_id: str,
+                                u=Depends(current_user)):
+        b = own_website(site_id, u)
+        if b["db_name"]:
+            return db_details(b, include_password=True)
+        suffix = secrets.token_hex(5)
+        db_name = f"yh_{suffix}"
+        db_user = f"yh_{suffix}"
+        password = secrets.token_urlsafe(18)
+        try:
+            db_admin.create(db_name, db_user, password)
+        except webhosting.DbNotConfigured as e:
+            raise HTTPException(503, str(e))
+        except Exception as e:
+            raise HTTPException(
+                502, f"Database create failed: {str(e)[:200]}")
+        db.x("UPDATE bots SET db_name=?, db_user=?, db_pass_enc=? "
+             "WHERE id=?",
+             (db_name, db_user,
+              webhosting.encrypt_secret(cfg.jwt_secret, password),
+              site_id))
+        b = db.one("SELECT * FROM bots WHERE id=?", (site_id,))
+        return db_details(b, include_password=True)
+
+    @app.post("/api/websites/{site_id}/database/reset-password")
+    def reset_website_database_password(
+            site_id: str, u=Depends(current_user)):
+        b = own_website(site_id, u)
+        if not b["db_name"]:
+            raise HTTPException(400, "Create the database first")
+        password = secrets.token_urlsafe(18)
+        try:
+            db_admin.reset_password(b["db_user"], password)
+        except webhosting.DbNotConfigured as e:
+            raise HTTPException(503, str(e))
+        except Exception as e:
+            raise HTTPException(
+                502, f"Password reset failed: {str(e)[:200]}")
+        db.x("UPDATE bots SET db_pass_enc=? WHERE id=?",
+             (webhosting.encrypt_secret(cfg.jwt_secret, password),
+              site_id))
+        b = db.one("SELECT * FROM bots WHERE id=?", (site_id,))
+        return db_details(b, include_password=True)
+
+    @app.get("/api/websites/{site_id}/dotenv")
+    def website_dotenv(site_id: str, u=Depends(current_user)):
+        own_website(site_id, u)
+        path = os.path.join(code_dir(site_id), ".env")
+        if not os.path.isfile(path):
+            example = os.path.join(code_dir(site_id), ".env.example")
+            content = ""
+            if os.path.isfile(example):
+                with open(example, errors="replace") as fh:
+                    content = fh.read()[:65536]
+            return {"exists": False, "content": content}
+        with open(path, errors="replace") as fh:
+            return {"exists": True, "content": fh.read()[:65536]}
+
+    @app.put("/api/websites/{site_id}/dotenv")
+    def save_website_dotenv(site_id: str, body: DotEnvIn,
+                            u=Depends(current_user)):
+        b = own_website(site_id, u)
+        if b["status"] == "suspended":
+            raise HTTPException(403, "Website is suspended")
+        if len(body.content) > 65536:
+            raise HTTPException(400, ".env file too large")
+        with open(os.path.join(code_dir(site_id), ".env"), "w") as fh:
+            fh.write(body.content)
+        return {"ok": True}
+
+    @app.post("/api/websites/{site_id}/composer-install")
+    def website_composer_install(site_id: str,
+                                 u=Depends(current_user)):
+        b = own_website(site_id, u)
+        if not os.path.isfile(os.path.join(code_dir(site_id),
+                                           "composer.json")):
+            raise HTTPException(
+                400, "No composer.json found. Upload your "
+                     "Laravel/PHP project zip first.")
+        if b["status"] != "running":
+            raise HTTPException(
+                409, "Start the website first, then run "
+                     "Composer install.")
+        try:
+            out = docker.exec(
+                b["container_name"],
+                ["composer", "install", "--no-dev",
+                 "--optimize-autoloader", "--no-interaction"],
+                timeout=600)
+        except DockerError as e:
+            raise HTTPException(
+                502, f"Composer install failed: {str(e)[:500]}")
+        return {"ok": True, "output": (out or "")[-4000:]}
+
     def _bot_action(bot_id, u, action):
         b = own_bot(bot_id, u)
         if b["status"] == "suspended":
@@ -912,12 +1402,50 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 bus.publish(u["id"], "bot_crashed",
                             {"bot_id": bot_id, "status": "crashed",
                              "reason": "startup_missing"})
+                if is_website(b):
+                    raise HTTPException(
+                        400, "No index.php found. Upload your "
+                             "PHP/Laravel zip (with index.php or "
+                             "public/index.php) in Files first.")
                 raise HTTPException(
                     400, f"Startup file {startup_file_of(b)} not "
                          "found. Upload it in Files or change "
                          "startup file.")
             # Migrate old containers off unless-stopped in place.
             docker.set_restart_policy_no(b["container_name"])
+            # Published ports are fixed at container-create time,
+            # so a saved web-port change (or a missing container)
+            # is applied by recreating before start/restart.
+            # Same allocation is kept; only the container spec
+            # is rebuilt. This is the "next restart" moment for
+            # a container_port change made while running.
+            state, _code = docker.state(b["container_name"])
+            needs_recreate = state == "missing" or (
+                not is_website(b)
+                and bot_web_fields(b)["web_port_restart_required"])
+            if needs_recreate:
+                try:
+                    recreate_container(b, preserve_running=False)
+                except DockerError as e:
+                    raise HTTPException(
+                        502, f"Container recreate failed: {e}")
+                action = "start"
+            # Re-sync the proxy conf on start/restart so a domain
+            # configured after enabling takes effect here.
+            try:
+                if is_website(b):
+                    if web_base_domain() and b["subdomain"]:
+                        webhosting.write_nginx_conf(
+                            cfg.nginx_sites_dir, b["subdomain"],
+                            web_base_domain(), b["host_port"],
+                            cfg.web_ssl_cert, cfg.web_ssl_key)
+                        webhosting.reload_nginx(cfg.nginx_reload_cmd)
+                elif bot_web_fields(b)["web_port_enabled"]:
+                    sync_bot_api_proxy(
+                        db.one("SELECT * FROM bots WHERE id=?",
+                               (bot_id,)))
+            except OSError:
+                pass  # container still starts; conf sync is retried
         try:
             getattr(docker, action)(b["container_name"])
         except DockerError as e:
@@ -947,6 +1475,158 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     @app.post("/api/bots/{bot_id}/restart")
     def restart_bot(bot_id: str, u=Depends(current_user)):
         return _bot_action(bot_id, u, "restart")
+
+    @app.post("/api/bots/{bot_id}/web-port")
+    def set_bot_web_port(bot_id: str, body: WebPortIn,
+                         u=Depends(current_user)):
+        """Enable/disable the bot's public API port.
+
+        Enable allocates one host port (BOT_WEB_PORT_START..END,
+        persisted, 127.0.0.1 only), injects PORT=<container_port>
+        and proxies <slug>.api.<WEB_BASE_DOMAIN> to it. Without
+        WEB_BASE_DOMAIN the port is still allocated localhost-only
+        and web_url stays null with web_domain_pending=true.
+        Changing container_port while the bot is running only
+        saves it: it takes effect on the next manual restart
+        (which recreates the container), never silently now.
+        Disable frees the port and removes the proxy conf.
+        """
+        b = own_bot(bot_id, u)  # 404 for other users, as elsewhere
+        if is_website(b):
+            raise HTTPException(
+                400, "Websites already have their own domain and "
+                     "port. Web port is only for bots.")
+        if not isinstance(body.enabled, bool):
+            raise HTTPException(400, "enabled must be true or false")
+        if body.container_port is not None and (
+                isinstance(body.container_port, bool)
+                or not isinstance(body.container_port, int)
+                or not 1024 <= body.container_port <= 65535):
+            raise HTTPException(
+                400, "container_port must be between 1024 and 65535")
+        old = bot_web_fields(b)
+        desired_container = body.container_port \
+            if body.container_port is not None \
+            else old["container_port"]
+
+        def fresh():
+            return db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+
+        def rollback():
+            db.x("UPDATE bots SET web_port_enabled=?, web_port=?, "
+                 "container_port=? WHERE id=?",
+                 (1 if old["web_port_enabled"] else 0,
+                  old["web_port"], old["container_port"], bot_id))
+            try:
+                sync_bot_api_proxy(fresh())
+            except OSError:
+                pass
+            try:
+                recreate_container(fresh())
+            except Exception:
+                pass
+
+        if body.enabled:
+            ensure_web_slug(b)
+            keep_port = old["web_port"] \
+                if old["web_port_enabled"] and old["web_port"] else None
+            host_port = keep_port or allocate_web_port()
+            for _attempt in range(5):
+                try:
+                    db.x("UPDATE bots SET web_port_enabled=1, "
+                         "web_port=?, container_port=? WHERE id=?",
+                         (host_port, desired_container, bot_id))
+                    break
+                except sqlite3.IntegrityError:
+                    # Lost an allocation race: pick the next port.
+                    if keep_port:
+                        raise HTTPException(
+                            503, "Web port conflict, try again")
+                    host_port = allocate_web_port()
+            else:
+                raise HTTPException(
+                    503, "No free web port available right now")
+            row = fresh()
+            fields = bot_web_fields(row)
+            try:
+                proxy_msg = sync_bot_api_proxy(row)
+            except OSError as e:
+                rollback()
+                raise HTTPException(
+                    502, f"Could not write nginx proxy conf: {e}")
+            if old["web_port_enabled"] and b["status"] == "running" \
+                    and fields["web_port_restart_required"]:
+                applied_port = row_val(row, "container_port_applied") \
+                    or old["container_port"]
+                note = (f"Container port saved ({desired_container}). "
+                        "It takes effect on the next restart; the "
+                        f"running container still uses "
+                        f"PORT={applied_port}. Restart the bot to "
+                        "apply it.")
+            else:
+                if not old["web_port_enabled"] \
+                        or fields["web_port_restart_required"]:
+                    try:
+                        recreate_container(row)
+                    except DockerError as e:
+                        rollback()
+                        raise HTTPException(
+                            502, "Web port saved but container "
+                                 f"recreate failed: {e}")
+                    row = fresh()
+                    fields = bot_web_fields(row)
+                if row["status"] == "running":
+                    note = ("Web port enabled and container "
+                            "recreated. Your app must listen on "
+                            f"0.0.0.0:{desired_container} inside the "
+                            "container (read the PORT env var).")
+                else:
+                    note = ("Web port enabled. Start the bot to "
+                            "serve it; your app must listen on "
+                            f"0.0.0.0:{desired_container} inside the "
+                            "container (read the PORT env var).")
+            if fields["web_domain_pending"]:
+                note += (" Domain setup pending: no public URL "
+                         "yet, port is on 127.0.0.1 only.")
+        else:
+            db.x("UPDATE bots SET web_port_enabled=0, web_port=NULL, "
+                 "container_port=? WHERE id=?",
+                 (desired_container, bot_id))
+            row = fresh()
+            if old["web_port_enabled"] \
+                    or bot_web_fields(row)["web_port_restart_required"]:
+                try:
+                    # Recreate so the old published port is really
+                    # released before it can be reallocated.
+                    recreate_container(row)
+                except DockerError as e:
+                    rollback()
+                    raise HTTPException(
+                        502, "Web port disable failed, container "
+                             f"recreate failed: {e}")
+                row = fresh()
+            proxy_msg = sync_bot_api_proxy(row)
+            fields = bot_web_fields(row)
+            note = ("Web port disabled. The host port was freed "
+                    "and the proxy was removed.")
+        bj = bot_json(row)
+        bus.publish(u["id"], "bot_status",
+                    {"bot_id": bot_id, "status": row["status"],
+                     "action": "web_port_enabled" if body.enabled
+                     else "web_port_disabled",
+                     "web_port_enabled": bj["web_port_enabled"],
+                     "web_port": bj["web_port"],
+                     "web_url": bj["web_url"]})
+        return {"ok": True, "bot": bj,
+                "web_port_enabled": bj["web_port_enabled"],
+                "web_port": bj["web_port"],
+                "container_port": bj["container_port"],
+                "web_url": bj["web_url"],
+                "web_domain_pending": bj["web_domain_pending"],
+                "web_port_restart_required":
+                    bj["web_port_restart_required"],
+                "restart_required": bj["web_port_restart_required"],
+                "proxy_message": proxy_msg, "note": note}
 
     @app.get("/api/bots/{bot_id}/logs")
     def bot_logs(bot_id: str, u=Depends(current_user)):
@@ -1520,6 +2200,23 @@ def create_app(cfg=None, docker=None, sk_transport=None,
 
     # ---- bot delete / bulk / clone / transfer / schedule / usage ----
     def delete_bot_record(b):
+        # Frees the bot web port (row deletion) and removes its
+        # API proxy conf. Covers user delete, bulk delete, admin
+        # delete and expiry-delete after the grace period; the
+        # allocation is kept during grace so renew restores it.
+        if row_val(b, "web_slug"):
+            webhosting.remove_bot_api_nginx_conf(
+                cfg.nginx_sites_dir, b["web_slug"])
+            webhosting.reload_nginx(cfg.nginx_reload_cmd)
+        if is_website(b):
+            webhosting.remove_nginx_conf(
+                cfg.nginx_sites_dir, b["subdomain"])
+            webhosting.reload_nginx(cfg.nginx_reload_cmd)
+            if b["db_name"]:
+                try:
+                    db_admin.drop(b["db_name"], b["db_user"])
+                except Exception:
+                    pass  # site delete must not block on DB cleanup
         try:
             docker.stop(b["container_name"])
         except Exception:
@@ -1590,6 +2287,10 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     @app.post("/api/bots/{bot_id}/clone")
     def clone_bot(bot_id: str, u=Depends(current_user)):
         b = own_bot(bot_id, u)
+        if is_website(b):
+            raise HTTPException(
+                400, "Website clone is not available yet. Create "
+                     "a new website and upload the zip there.")
         total = db.one("SELECT COUNT(*) c FROM bots")["c"]
         if total >= cfg.max_bots:
             raise HTTPException(503, "Server full, new bots paused")
@@ -1606,15 +2307,21 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         except DockerError as e:
             shutil.rmtree(bot_dir(new_id), ignore_errors=True)
             raise HTTPException(502, f"Container create failed: {e}")
+        # Clone keeps the container_port preference but NOT the
+        # web-port allocation/slug: one host port per bot, the
+        # clone must enable its own.
         db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
-             "container_name,env_json,expires_at,startup_file) "
-             "VALUES(?,?,?,?,?,?,?,?,?)",
+             "container_name,env_json,expires_at,startup_file,"
+             "container_port) VALUES(?,?,?,?,?,?,?,?,?,?)",
              (new_id, u["id"], (b["name"] + " copy")[:60], b["plan_id"],
               "stopped", container, b["env_json"], b["expires_at"],
-              (b["startup_file"] if "startup_file" in b.keys() else None) or "main.py"))
+              (b["startup_file"] if "startup_file" in b.keys() else None) or "main.py",
+              bot_web_fields(b)["container_port"]))
         nb = db.one("SELECT * FROM bots WHERE id=?", (new_id,))
         return {"bot": bot_json(nb),
-                "note": "Clone shares the original expiry date."}
+                "note": "Clone shares the original expiry date. "
+                        "Web port is not copied; enable it on the "
+                        "clone to get its own port."}
 
     @app.post("/api/bots/{bot_id}/transfer")
     def transfer_bot(bot_id: str, body: TransferIn,
@@ -1951,6 +2658,9 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     def set_startup(bot_id: str, body: StartupIn,
                     u=Depends(current_user)):
         b = own_bot(bot_id, u)
+        if is_website(b):
+            raise HTTPException(
+                400, "Websites use index.php, no startup file.")
         if b["status"] == "suspended":
             raise HTTPException(403, "Bot suspended by admin")
         rel = _safe_startup_name(body.startup_file)
@@ -2043,6 +2753,10 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     async def restore_bot(bot_id: str, file: UploadFile = File(...),
                           u=Depends(current_user)):
         b = own_bot(bot_id, u)
+        if is_website(b):
+            raise HTTPException(
+                400, "Use Upload Zip on the website page to "
+                     "restore website files.")
         data = await file.read()
         if len(data) > cfg.max_upload_mb * 1024 * 1024:
             raise HTTPException(400, f"File too big, max {cfg.max_upload_mb} MB")
@@ -2247,6 +2961,14 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             "bots_total": one("SELECT COUNT(*) FROM bots"),
             "bots_running": one("SELECT COUNT(*) FROM bots "
                                 "WHERE status='running'"),
+            "websites_total": one(
+                "SELECT COUNT(*) FROM bots WHERE kind='website'"),
+            "websites_running": one(
+                "SELECT COUNT(*) FROM bots WHERE kind='website' "
+                "AND status='running'"),
+            "bot_web_ports_used": one(
+                "SELECT COUNT(*) FROM bots "
+                "WHERE web_port IS NOT NULL"),
             "orders_paid": one("SELECT COUNT(*) FROM orders "
                                "WHERE status='paid'"),
             "revenue_bdt": one("SELECT SUM(amount_bdt) FROM orders "
@@ -2610,7 +3332,13 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             db.x("UPDATE bots SET last_scheduled_restart=? WHERE id=?",
                  (today, b["id"]))
             try:
-                docker.restart(b["container_name"])
+                if not is_website(b) and bot_web_fields(b)[
+                        "web_port_restart_required"]:
+                    # A scheduled restart is a restart: apply a
+                    # saved container_port change by recreating.
+                    recreate_container(b)
+                else:
+                    docker.restart(b["container_name"])
                 db.x("UPDATE bots SET started_at=? WHERE id=?",
                      (iso(t), b["id"]))
                 bus.publish(b["user_id"], "bot_status",
@@ -2749,7 +3477,15 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                          "crash_stopped=1, last_crash_at=? WHERE id=?",
                          (iso(now()), b["id"]))
                     continue
-                docker.start(b["container_name"])
+                if state == "missing" or (not is_website(b)
+                        and bot_web_fields(b)[
+                            "web_port_restart_required"]):
+                    # Recreate so the saved web-port publish spec
+                    # (127.0.0.1:web_port:container_port + PORT)
+                    # is what actually comes back after reboot.
+                    recreate_container(b)
+                else:
+                    docker.start(b["container_name"])
                 db.x("UPDATE bots SET started_at=? WHERE id=?",
                      (iso(now()), b["id"]))
                 bus.publish(b["user_id"], "bot_status",
