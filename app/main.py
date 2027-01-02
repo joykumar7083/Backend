@@ -22,6 +22,7 @@ from .db import DB
 from .docker_mgr import DockerError, make_docker
 from .realtime import EventBus
 from . import supportkori, webhosting
+from .logo_data import LOGO_PNG
 from .mailer import SmtpMailer, build_email_html
 from .push import FcmPush
 
@@ -1625,6 +1626,15 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     @app.get("/health")
     def health():
         return {"ok": True}
+
+    @app.get("/static/logo.png")
+    def static_logo():
+        # Public logo for email clients (embedded in
+        # app/logo_data.py; no auth, long cache).
+        return Response(
+            content=LOGO_PNG, media_type="image/png",
+            headers={"Cache-Control":
+                     "public, max-age=604800, immutable"})
 
     # ---- orders / payment ----
     @app.post("/api/orders")

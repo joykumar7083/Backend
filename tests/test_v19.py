@@ -158,13 +158,15 @@ def test_register_sends_code_premium_html_and_verify(env):
     code = code_from(mailer)
     assert code in mail["text"]
     html = mail["html"]
-    assert html and "#F5F6FB" in html  # off-white background
+    assert html and "#EEF2F9" in html  # light background
     assert "border-radius:24px" in html  # white rounded card
-    assert "#6D5CFF" in html and "#8B7BFF" in html \
-        and "#4FC3FF" in html  # violet-blue gradient
-    assert "linear-gradient" in html
-    assert code in html and "letter-spacing:10px" in html
-    assert "support@bdcodeshop.com" in html
+    assert "#0A2A8F" in html and "#0EA5E9" in html  # navy/cyan
+    assert "https://yutahost.duckdns.org/static/logo.png" in html
+    assert 'alt="YutaHost"' in html and 'width="180"' in html
+    assert "2px dashed" in html  # dashed code box
+    assert "Valid for 15 minutes only" in html  # validity pill
+    assert code in html and "letter-spacing:12px" in html
+    assert "support@yutacloud.site" in html
     assert "If you did not request this" in html
     assert "YutaHost" in html
     assert "{code}" not in html and "{subject}" not in html
@@ -503,8 +505,9 @@ def test_notifications_sent_and_toggle_off_skips(env):
     assert any("is ready" in s for s in subjects)
     assert any("payment confirmed" in s for s in subjects)
     for m in new:  # every email is premium HTML too
-        assert m["html"] and "linear-gradient" in m["html"]
-        assert "support@bdcodeshop.com" in m["html"]
+        assert m["html"] and "#0A2A8F" in m["html"]
+        assert "/static/logo.png" in m["html"]
+        assert "support@yutacloud.site" in m["html"]
     # Toggle off: next purchase sends nothing, logs skipped.
     r = client.put("/api/account/email-notifications", headers=h,
                    json={"enabled": False})
@@ -587,7 +590,8 @@ def test_crash_email_via_maintenance(env):
     app.state.run_maintenance()
     new = mailer.sent[before:]
     assert any("crashed" in m["subject"] for m in new)
-    assert all(m["html"] and "#6D5CFF" in m["html"] for m in new)
+    assert all(m["html"] and "#0A2A8F" in m["html"]
+               and "/static/logo.png" in m["html"] for m in new)
 
 
 def test_smtp_mailer_multipart_and_tls_modes(monkeypatch):
@@ -625,9 +629,9 @@ def test_smtp_mailer_multipart_and_tls_modes(monkeypatch):
     monkeypatch.setattr(mailer_mod.smtplib, "SMTP", FakeSMTP)
     monkeypatch.setattr(mailer_mod.smtplib, "SMTP_SSL", FakeSMTPSSL)
     cfg = Config()
-    cfg.smtp_host = "mail.bdcodeshop.com"
-    cfg.smtp_user = "support@bdcodeshop.com"
-    cfg.smtp_from = "support@bdcodeshop.com"
+    cfg.smtp_host = "smtp-relay.brevo.com"
+    cfg.smtp_user = "login@smtp-brevo.com"
+    cfg.smtp_from = "support@yutacloud.site"
     cfg.smtp_password = "test-only-password"
     cfg.smtp_port = 465
     cfg.smtp_use_ssl = True
@@ -649,9 +653,10 @@ def test_smtp_mailer_multipart_and_tls_modes(monkeypatch):
              .decode() for p in msg.iter_parts()}
     assert "123456" in parts["text/plain"]
     assert "YutaHost" in parts["text/plain"]
-    assert "#6D5CFF" in parts["text/html"]
+    assert "#0A2A8F" in parts["text/html"]
+    assert "/static/logo.png" in parts["text/html"]
     assert "123456" in parts["text/html"]
-    assert "support@bdcodeshop.com" in parts["text/html"]
+    assert "support@yutacloud.site" in parts["text/html"]
     # Port 587 -> plain SMTP + STARTTLS even with USE_SSL=1.
     calls.clear()
     cfg.smtp_port = 587
@@ -661,3 +666,13 @@ def test_smtp_mailer_multipart_and_tls_modes(monkeypatch):
     cfg.smtp_password = ""
     assert mailer.configured is False
     assert mailer.send("a@example.com", "Hi", "Body") is False
+
+
+def test_static_logo_route_serves_png(env):
+    client, app, cfg, mailer = env
+    r = client.get("/static/logo.png")
+    assert r.status_code == 200
+    assert r.headers["content-type"].startswith("image/png")
+    assert r.content[:8] == b"\x89PNG\r\n\x1a\n"
+    assert len(r.content) > 10000
+    assert "max-age" in r.headers.get("cache-control", "")

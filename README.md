@@ -381,18 +381,18 @@ bot code:
 ## v1.9: email verification, categories/eggs, server purchase
 
 - **SMTP email** (`app/mailer.py`, stdlib `smtplib` only):
-  env `SMTP_HOST` (default `mail.bdcodeshop.com`), `SMTP_PORT`
-  (465), `SMTP_USER`/`SMTP_FROM` (default
-  `support@bdcodeshop.com`), `SMTP_PASSWORD` (default empty =
-  email disabled), `SMTP_USE_SSL` (1). Port 465 uses implicit
+  env `SMTP_HOST` (default `smtp-relay.brevo.com`), `SMTP_PORT`
+  (587), `SMTP_USER` (Brevo login, server `.env` only),
+  `SMTP_FROM` (default `support@yutacloud.site`),
+  `SMTP_PASSWORD` (default empty = email disabled),
+  `SMTP_USE_SSL` (0). Port 465 uses implicit
   SSL (`SMTP_SSL`); port 587 uses STARTTLS. The password lives
   **only in the server `.env`** - never in code/repo/app/chat,
   never logged. Every email is `multipart/alternative`:
-  clean plain text + premium soft HTML matching the app
-  (off-white `#F5F6FB`, white rounded card, violet-blue
-  gradient `#6D5CFF -> #8B7BFF -> #4FC3FF`, soft shadow,
-  system typography, YutaHost branding, big letter-spaced
-  verification code block, details table for
+  clean plain text + clean premium HTML (light background,
+  white rounded card, YutaHost logo centered at the top served
+  from `/static/logo.png`, bold navy `#0A2A8F` heading, cyan
+  dashed code box with a validity pill, details table for
   payment/server/expiry, support footer). Inbox-safe: table
   layout, inline CSS only, no external images/fonts/JS,
   Gmail-app safe, all user values HTML-escaped.
