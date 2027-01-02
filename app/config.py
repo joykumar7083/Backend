@@ -79,6 +79,24 @@ class Config:
     # Hostname site containers use to reach MariaDB.
     mysql_public_host: str = os.environ.get(
         "MYSQL_PUBLIC_HOST", "host.docker.internal")
+    # phpMyAdmin (Database tab auto-login). Public base URL of
+    # the stock phpMyAdmin container behind nginx, e.g.
+    # https://yutahost.duckdns.org/phpmyadmin . Empty/invalid =
+    # not configured: the app honestly shows setup-pending and
+    # no launch token is issued. The container itself binds
+    # 127.0.0.1:PHPMYADMIN_PORT only (README deploy steps);
+    # the backend never proxies it and never sends the DB
+    # password to the app - a one-time token (below) is
+    # exchanged server-side for an auto-login form.
+    phpmyadmin_url: str = os.environ.get("PHPMYADMIN_URL", "")
+    phpmyadmin_port: int = _int("PHPMYADMIN_PORT", 18090)
+    phpmyadmin_token_ttl_seconds: int = _int(
+        "PHPMYADMIN_TOKEN_TTL_SECONDS", 120)
+    # Public origin of this backend, used to build the
+    # one-time launch URL returned to the app. Empty = derive
+    # the origin from PHPMYADMIN_URL (same domain in the
+    # documented setup).
+    public_base_url: str = os.environ.get("PUBLIC_BASE_URL", "")
     # Email (SMTP, v1.9). Password ONLY in server .env; empty
     # password = email disabled (no verification restriction,
     # user_json reports email_configured=false honestly).

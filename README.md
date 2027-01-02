@@ -279,6 +279,118 @@ config, and reloads nginx only if `NGINX_RELOAD_CMD` is set.
 Deferred: email hosting, DNS zone editor, custom domain +
 auto-SSL, cron/queue UI, backup schedule.
 
+## phpMyAdmin (website Database tab)
+
+From a website's Database tab the owner can open phpMyAdmin
+already logged in as that site's own `yh_<id>` MySQL user
+(grant: only its own database, so no other site's data is
+visible). Design: stock `phpmyadmin/phpmyadmin` container,
+no custom signon code.
+
+- `POST /api/websites/{site_id}/phpmyadmin` (auth,
+  owner-only, other users 404) returns
+  `{configured, url, expires_in_seconds}`. `url` is a
+  one-time launch link: token bound to user+site, stored
+  SHA-256-hashed, single-use (atomic consume), ~2 min
+  expiry (`PHPMYADMIN_TOKEN_TTL_SECONDS`, clamped 30-600).
+  The DB password is **never** in this response.
+- `GET /phpmyadmin/launch?token=...` consumes the token
+  server-side and returns a `Cache-Control: no-store`,
+  `Referrer-Policy: no-referrer` auto-submit form that
+  POSTs `pma_username`/`pma_password`/`server=1` straight
+  to phpMyAdmin over HTTPS (POST body only - credentials
+  never in a URL). Invalid token 401, expired/reused 410.
+- Database details/list JSON carry `phpmyadmin_configured`.
+  If `PHPMYADMIN_URL` is empty/invalid (HTTPS required,
+  plain HTTP only on localhost): `configured: false`,
+  `url: null`, honest setup-pending message, no token
+  issued. No database yet: `configured: true, url: null,
+  exists: false`.
+
+### One-time VPS setup (partner permission first)
+
+1. Partner permission + RAM share (shared VPS; container
+   capped at 256 MB below). MariaDB already running with
+   the per-site users; keep 3306 firewalled from the
+   public internet (ufw). The phpMyAdmin container reaches
+   MariaDB via the Docker host gateway - if ufw blocks
+   that, allow **only the Docker bridge subnet**, e.g.
+   check `docker network inspect bridge` then
+   `ufw allow from 172.17.0.0/16 to any port 3306`
+   (use the real bridge subnet; never `ufw allow 3306`).
+2. Run the container, bound to localhost only:
+
+   ```bash
+   docker run -d --name yutahost-phpmyadmin \
+     --restart unless-stopped \
+     --memory=256m --cpus=0.5 \
+     -p 127.0.0.1:18090:80 \
+     --add-host=host.docker.internal:host-gateway \
+     -e PMA_HOST=host.docker.internal \
+     -e PMA_PORT=3306 \
+     -e PMA_ABSOLUTE_URI=https://yutahost.duckdns.org/phpmyadmin/ \
+     -e UPLOAD_LIMIT=64M \
+     -e MEMORY_LIMIT=256M \
+     phpmyadmin/phpmyadmin
+   curl -sI http://127.0.0.1:18090/ | head -1   # expect 200/302
+   ```
+
+   Do NOT open 18090 in the firewall. `PMA_ABSOLUTE_URI`
+   must match the public URL below (trailing slash) or
+   phpMyAdmin redirects/cookies break behind the subpath.
+   No `PMA_USER`/`PMA_PASSWORD`: each login is the site's
+   own user. (Compose equivalent: same image/ports/env in
+   a `phpmyadmin:` service with `restart: unless-stopped`
+   and `extra_hosts: ["host.docker.internal:host-gateway"]`.)
+3. Nginx (partner-approved edit of the **existing**
+   `yutahost.duckdns.org` server block only - do not touch
+   partner sites). The exact-match launch location MUST be
+   present, otherwise `/phpmyadmin/launch` is proxied to
+   the container instead of the backend:
+
+   ```nginx
+   # One-time launch: backend consumes the token.
+   # access_log off: the URL carries the one-time token.
+   location = /phpmyadmin/launch {
+       access_log off;
+       proxy_pass http://127.0.0.1:8787;
+       proxy_set_header Host $host;
+       proxy_set_header X-Real-IP $remote_addr;
+       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+       proxy_set_header X-Forwarded-Proto $scheme;
+   }
+   location /phpmyadmin/ {
+       proxy_pass http://127.0.0.1:18090/;
+       proxy_set_header Host $host;
+       proxy_set_header X-Real-IP $remote_addr;
+       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+       proxy_set_header X-Forwarded-Proto $scheme;
+       client_max_body_size 64m;
+   }
+   ```
+
+   `nginx -t && nginx -s reload` (only after the test
+   passes; if it fails, remove the block and reload -
+   partner sites must keep working).
+4. Backend server `.env` (never in chat/repo):
+   `PHPMYADMIN_URL=https://yutahost.duckdns.org/phpmyadmin`
+   and `PHPMYADMIN_PORT=18090`. `PUBLIC_BASE_URL` only if
+   the backend's public origin differs from the
+   phpMyAdmin origin. Also add `--no-access-log` to the
+   uvicorn `ExecStart` in `bot-hosting.service`
+   (`deploy/bot-hosting.service` already has it:
+   `systemctl daemon-reload` after copying) so launch
+   tokens / WS JWTs in query strings never land in the
+   journal. Restart: `systemctl restart bot-hosting`,
+   check `curl http://127.0.0.1:8787/health`.
+5. Test: app -> website -> Database -> create database ->
+   Open phpMyAdmin. It should land logged in showing only
+   that site's `yh_<id>` database. Reopening the same
+   launch link must say expired/already used. If login
+   fails, check `docker logs yutahost-phpmyadmin` and that
+   MariaDB accepts the Docker bridge (step 1) - do not
+   "fix" it by opening 3306/18090 publicly.
+
 ## Bot web port (Flask/FastAPI API in a bot)
 
 A bot (not a website) can expose one HTTP port from its
@@ -291,9 +403,19 @@ bot code:
   valid 1024-65535, otherwise 400). Owner-only (other users
   get 404); websites get a clear 400.
 - Bot JSON gains `web_port_enabled`, `web_port` (allocated
-  host port or null), `container_port`, `web_url` (or null),
+  host port or null), `allocated_port` (app-facing alias of
+  `web_port` - the ONE port to display; `container_port`
+  5000/8000 is only what the code listens on inside the
+  container and must never be shown as the server port),
+  `container_port`, `web_url` (or null),
   `web_domain_pending`, plus `web_slug` and
-  `web_port_restart_required`.
+  `web_port_restart_required`. The same fields are in the
+  purchase/create-empty/upload responses, `GET /api/bots`
+  and `GET /api/bots/{id}` (owner-only detail refresh).
+  Flask/FastAPI purchase, create-empty, upload and clone
+  all allocate port+slug at creation; an enabled legacy
+  row that lost its slug/port self-heals on read
+  (`web_port_restart_required: true` until restarted).
 - Enable allocates one unique host port from
   `BOT_WEB_PORT_START`..`BOT_WEB_PORT_END` (default
   19000-19199, persisted in SQLite with a unique index;
@@ -331,8 +453,10 @@ bot code:
   freed port is really released before reuse). Delete, bulk
   delete, admin delete and expiry-delete (after the 2-day
   grace; allocation is kept during grace so renew restores
-  the same URL/port) do the same cleanup. Clone does not
-  copy the allocation; the clone enables its own.
+  the same URL/port) do the same cleanup. Clone never copies
+  the allocation: a Flask/FastAPI clone is allocated its own
+  port+slug at clone time, a plain-bot clone enables its
+  own.
 - Security: raw ports are localhost-only (never open
   19000-19199 in the firewall; nginx on 80/443 is the only
   public entry), one port per bot, container RAM/CPU/pids

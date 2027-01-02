@@ -87,6 +87,12 @@ CREATE TABLE IF NOT EXISTS notifications(
   body TEXT NOT NULL DEFAULT '',
   data_json TEXT NOT NULL DEFAULT '{}', read_at TEXT,
   created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS phpmyadmin_tokens(
+  token_hash TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  site_id TEXT NOT NULL,
+  expires_at TEXT NOT NULL, used_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS device_tokens(
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   user_id INTEGER NOT NULL REFERENCES users(id),

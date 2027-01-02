@@ -1,6 +1,7 @@
 import asyncio
 import hashlib
 import hmac
+import html as html_lib
 import json
 import os
 import re
@@ -10,6 +11,7 @@ import sqlite3
 import time
 import zipfile
 from datetime import datetime, timedelta, timezone
+from urllib.parse import urlparse
 
 import jwt
 from fastapi import (Depends, FastAPI, File, Form, Header, HTTPException,
@@ -318,24 +320,50 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         """Contract fields for bot JSON. web_url is only claimed
         when WEB_BASE_DOMAIN is set (valid) and the port is
         enabled; otherwise web_domain_pending says so honestly
-        and the port is localhost-only."""
+        and the port is localhost-only.
+
+        allocated_port is the app-facing alias of web_port: the
+        ONE allocated host port to display. container_port
+        (5000/8000) is only what the code listens on inside the
+        container and must never be shown as the server port.
+
+        Self-heal: an enabled bot that lost its slug (legacy
+        row) gets one here, so web_url is not silently missing
+        while a domain is configured; an enabled bot with no
+        allocated port (legacy/corrupt row) is allocated one.
+        A deliberately disabled bot is left disabled. Heal
+        failures (port range exhausted) never break list/detail
+        JSON: the fields then honestly report pending."""
         enabled = bool(row_val(b, "web_port_enabled", 0))
         container_port = row_val(b, "container_port", 5000) or 5000
         slug = row_val(b, "web_slug")
+        web_port = row_val(b, "web_port")
+        if enabled and (not web_port or not slug
+                        or not webhosting._valid_slug(slug)):
+            try:
+                if not web_port:
+                    web_port = allocate_web_port()
+                    db.x("UPDATE bots SET web_port=? WHERE id=?",
+                         (web_port, b["id"]))
+                if not slug or not webhosting._valid_slug(slug):
+                    slug = ensure_web_slug(b)
+            except Exception:
+                pass  # report pending below, never 500 a list
         base = web_base_domain()
         web_url = None
-        if enabled and slug and base and row_val(b, "web_port"):
+        if enabled and slug and base and web_port:
             web_url = webhosting.bot_api_url(
                 slug, base,
                 ssl=bool(getattr(cfg, "bot_web_ssl_cert", "")
                          and getattr(cfg, "bot_web_ssl_key", "")))
-        desired = (row_val(b, "web_port"), container_port) \
+        desired = (web_port, container_port) \
             if enabled else (None, None)
         applied = (row_val(b, "web_port_applied"),
                    row_val(b, "container_port_applied"))
         return {
             "web_port_enabled": enabled,
-            "web_port": row_val(b, "web_port") if enabled else None,
+            "web_port": web_port if enabled else None,
+            "allocated_port": web_port if enabled else None,
             "container_port": int(container_port),
             "web_url": web_url,
             "web_domain_pending": bool(enabled and not web_url),
@@ -1997,6 +2025,16 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                     "ORDER BY created_at DESC", (u["id"],))
         return {"bots": [bot_json(b, with_stats=True) for b in rows]}
 
+    @app.get("/api/bots/{bot_id}")
+    def bot_detail(bot_id: str, u=Depends(current_user)):
+        """One server's full JSON (owner-only, 404 for other
+        users). Same fields as the list - including
+        allocated_port/web_url/web_domain_pending - so the
+        detail screen can refresh instead of trusting a stale
+        list object."""
+        return {"bot": bot_json(own_bot(bot_id, u),
+                                with_stats=True)}
+
     @app.post("/api/bots")
     async def upload_bot(name: str = Form(...), plan_id: str = Form(...),
                          env: str = Form("{}"),
@@ -2282,7 +2320,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                              for b in rows],
                 "base_domain": web_base_domain(),
                 "db_configured": bool(cfg.mysql_admin_user
-                                      and cfg.mysql_admin_password)}
+                                      and cfg.mysql_admin_password),
+                "phpmyadmin_configured": phpmyadmin_configured()}
 
     @app.post("/api/websites/create")
     def create_website(body: CreateEmptyIn,
@@ -2475,6 +2514,58 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         return {"ok": True, "website": bot_json(b),
                 "docroot": docroot or "root"}
 
+    # ---- phpMyAdmin one-time auto-login (Database tab) ----
+    # Design: stock phpmyadmin/phpmyadmin container bound to
+    # 127.0.0.1:PHPMYADMIN_PORT, proxied by nginx at
+    # PHPMYADMIN_URL (README). The app never receives the DB
+    # password for this: POST .../phpmyadmin (owner-only)
+    # returns a one-time launch URL; GET /phpmyadmin/launch
+    # consumes the token server-side and returns a no-store
+    # auto-submit form that POSTs the site's own yh_<id>
+    # credentials straight to phpMyAdmin over HTTPS (POST
+    # body only - never in a URL, the app API response, or
+    # logs; nginx access_log is off for the launch location
+    # and uvicorn runs --no-access-log, see README/deploy).
+    def phpmyadmin_base():
+        """Normalized PHPMYADMIN_URL or None when unset/invalid
+        (setup-pending, never a fake URL). HTTPS required,
+        except plain HTTP on localhost for local testing."""
+        raw = (getattr(cfg, "phpmyadmin_url", "") or "").strip()
+        if not raw:
+            return None
+        try:
+            p = urlparse(raw)
+        except ValueError:
+            return None
+        if p.scheme not in ("https", "http") or not p.netloc \
+                or p.username or p.password or p.query \
+                or p.fragment:
+            return None
+        if p.scheme == "http" and p.hostname not in (
+                "127.0.0.1", "localhost", "::1"):
+            return None
+        return raw.rstrip("/")
+
+    def phpmyadmin_public_base():
+        """Origin the launch URL is built on: PUBLIC_BASE_URL
+        when set, else the PHPMYADMIN_URL origin (same domain
+        in the documented nginx setup)."""
+        raw = (getattr(cfg, "public_base_url", "") or "").strip()
+        if raw:
+            p = urlparse(raw)
+            if p.scheme in ("https", "http") and p.netloc:
+                return raw.rstrip("/")
+            return None
+        base = phpmyadmin_base()
+        if not base:
+            return None
+        p = urlparse(base)
+        return f"{p.scheme}://{p.netloc}"
+
+    def phpmyadmin_configured():
+        return bool(phpmyadmin_base()
+                    and phpmyadmin_public_base())
+
     def db_details(b, include_password=False):
         configured = bool(cfg.mysql_admin_user
                           and cfg.mysql_admin_password)
@@ -2482,7 +2573,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                "exists": bool(b["db_name"]),
                "db_name": b["db_name"], "db_user": b["db_user"],
                "db_host": cfg.mysql_public_host,
-               "db_port": cfg.mysql_admin_port}
+               "db_port": cfg.mysql_admin_port,
+               "phpmyadmin_configured": phpmyadmin_configured()}
         if include_password and b["db_pass_enc"]:
             out["db_password"] = webhosting.decrypt_secret(
                 cfg.jwt_secret, b["db_pass_enc"])
@@ -2542,6 +2634,145 @@ def create_app(cfg=None, docker=None, sk_transport=None,
               site_id))
         b = db.one("SELECT * FROM bots WHERE id=?", (site_id,))
         return db_details(b, include_password=True)
+
+    @app.post("/api/websites/{site_id}/phpmyadmin")
+    def website_phpmyadmin(site_id: str,
+                           u=Depends(current_user)):
+        """Issue a one-time phpMyAdmin launch URL (owner-only;
+        other users get 404, as elsewhere). The DB password is
+        NOT in this response - only a short-lived single-use
+        token bound to this user+site, stored hashed."""
+        b = own_website(site_id, u)
+        if not phpmyadmin_configured():
+            return {"configured": False, "url": None,
+                    "message": (
+                        "phpMyAdmin is not set up on the server "
+                        "yet. Ask admin to run the phpMyAdmin "
+                        "container and set PHPMYADMIN_URL in "
+                        "server .env (README).")}
+        if not b["db_name"] or not b["db_user"] \
+                or not b["db_pass_enc"]:
+            return {"configured": True, "url": None,
+                    "exists": False,
+                    "message": "Create the database first, then "
+                               "open phpMyAdmin."}
+        if not webhosting.decrypt_secret(cfg.jwt_secret,
+                                         b["db_pass_enc"]):
+            return {"configured": True, "url": None,
+                    "exists": True,
+                    "message": "Database password could not be "
+                               "read. Reset the database "
+                               "password, then try again."}
+        ttl = int(getattr(cfg, "phpmyadmin_token_ttl_seconds",
+                          120) or 120)
+        ttl = max(30, min(ttl, 600))
+        # Prune dead tokens so the table cannot grow forever.
+        db.x("DELETE FROM phpmyadmin_tokens WHERE expires_at<?",
+             (iso(now() - timedelta(days=1)),))
+        token = secrets.token_urlsafe(32)
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        db.x("INSERT INTO phpmyadmin_tokens(token_hash,user_id,"
+             "site_id,expires_at) VALUES(?,?,?,?)",
+             (token_hash, u["id"], site_id,
+              iso(now() + timedelta(seconds=ttl))))
+        url = (phpmyadmin_public_base()
+               + "/phpmyadmin/launch?token=" + token)
+        return {"configured": True, "url": url,
+                "expires_in_seconds": ttl}
+
+    @app.get("/phpmyadmin/launch")
+    def phpmyadmin_launch(token: str = ""):
+        """Consume a one-time token and auto-login to
+        phpMyAdmin as the site's own DB user. No auth header:
+        the token itself is the credential (single-use,
+        ~2 min, bound to user+site, hashed at rest). The
+        returned page is no-store and POSTs credentials in
+        the form body to phpMyAdmin - never in a URL."""
+        headers = {"Cache-Control": "no-store",
+                   "Referrer-Policy": "no-referrer",
+                   "X-Content-Type-Options": "nosniff"}
+
+        def fail(status, message):
+            body = ("<!DOCTYPE html><html><head>"
+                    "<meta charset=\"utf-8\">"
+                    "<meta name=\"viewport\" content=\"width="
+                    "device-width,initial-scale=1\">"
+                    "<title>phpMyAdmin</title></head><body>"
+                    "<p>" + html_lib.escape(message) + "</p>"
+                    "</body></html>")
+            return HTMLResponse(body, status_code=status,
+                                headers=headers)
+
+        base = phpmyadmin_base()
+        if not base:
+            return fail(503, "phpMyAdmin is not set up on "
+                             "this server yet.")
+        if not token or len(token) > 200:
+            return fail(401, "Invalid phpMyAdmin link. Open "
+                             "it again from the app.")
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        row = db.one("SELECT * FROM phpmyadmin_tokens "
+                     "WHERE token_hash=?", (token_hash,))
+        if not row:
+            return fail(401, "Invalid phpMyAdmin link. Open "
+                             "it again from the app.")
+        if row["used_at"] or row["expires_at"] <= iso(now()):
+            return fail(410, "This phpMyAdmin link has "
+                             "expired or was already used. "
+                             "Open it again from the app.")
+        # Atomic single-use consume: only one request wins,
+        # even if the link is opened twice at once.
+        cur = db.x("UPDATE phpmyadmin_tokens SET used_at=? "
+                   "WHERE token_hash=? AND used_at IS NULL "
+                   "AND expires_at>?",
+                   (iso(now()), token_hash, iso(now())))
+        if cur.rowcount != 1:
+            return fail(410, "This phpMyAdmin link has "
+                             "expired or was already used. "
+                             "Open it again from the app.")
+        b = db.one("SELECT * FROM bots WHERE id=?",
+                   (row["site_id"],))
+        if not b or b["user_id"] != row["user_id"] \
+                or not is_website(b) or not b["db_user"] \
+                or not b["db_pass_enc"]:
+            return fail(410, "This phpMyAdmin link is no "
+                             "longer valid. Open it again "
+                             "from the app.")
+        password = webhosting.decrypt_secret(
+            cfg.jwt_secret, b["db_pass_enc"])
+        if not password:
+            return fail(503, "Database password could not be "
+                             "read. Reset the database "
+                             "password in the app, then try "
+                             "again.")
+        action = base if base.endswith(".php") else base + "/"
+        origin = phpmyadmin_public_base() or ""
+        headers["Content-Security-Policy"] = (
+            "default-src 'none'; script-src 'unsafe-inline'; "
+            f"form-action 'self' {origin}".strip())
+        esc = lambda v: html_lib.escape(str(v), quote=True)
+        body = (
+            "<!DOCTYPE html><html><head>"
+            "<meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width="
+            "device-width,initial-scale=1\">"
+            "<meta name=\"referrer\" content=\"no-referrer\">"
+            "<title>Opening phpMyAdmin...</title></head><body>"
+            "<p>Opening phpMyAdmin...</p>"
+            f"<form id=\"pma\" method=\"post\" "
+            f"action=\"{esc(action)}\">"
+            f"<input type=\"hidden\" name=\"pma_username\" "
+            f"value=\"{esc(b['db_user'])}\">"
+            f"<input type=\"hidden\" name=\"pma_password\" "
+            f"value=\"{esc(password)}\">"
+            "<input type=\"hidden\" name=\"server\" value=\"1\">"
+            "<noscript><button type=\"submit\">"
+            "Open phpMyAdmin</button></noscript>"
+            "</form>"
+            "<script>document.getElementById('pma')"
+            ".submit();</script>"
+            "</body></html>")
+        return HTMLResponse(body, headers=headers)
 
     @app.get("/api/websites/{site_id}/dotenv")
     def website_dotenv(site_id: str, u=Depends(current_user)):
@@ -2865,6 +3096,7 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         return {"ok": True, "bot": bj,
                 "web_port_enabled": bj["web_port_enabled"],
                 "web_port": bj["web_port"],
+                "allocated_port": bj["allocated_port"],
                 "container_port": bj["container_port"],
                 "web_url": bj["web_url"],
                 "web_domain_pending": bj["web_domain_pending"],
@@ -3547,34 +3779,66 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                         ignore=shutil.ignore_patterns(".packages"))
         plan = PLANS[b["plan_id"]]
         container = f"bh-{new_id}"
+        category = (b["category"] if "category" in b.keys()
+                    else "bot") or "bot"
+        egg = (b["egg"] if "egg" in b.keys()
+               else "python_bot") or "python_bot"
+        container_port = bot_web_fields(b)["container_port"]
+        # A Flask/FastAPI clone is a web server: it gets its
+        # OWN allocated port+slug at clone time (never the
+        # original's - one host port per bot), so its URL/port
+        # are never missing. A plain bot clone keeps only the
+        # container_port preference and enables its own.
+        host_port, slug = None, None
+        if EGGS.get(egg, {}).get("web"):
+            try:
+                host_port = allocate_web_port()
+            except HTTPException:
+                shutil.rmtree(bot_dir(new_id), ignore_errors=True)
+                raise
+            base_slug = webhosting.bot_api_slug(
+                (b["name"] + " copy")[:60], new_id)
+            slug, n = base_slug, 2
+            while db.one("SELECT id FROM bots WHERE web_slug=?",
+                         (slug,)):
+                slug = f"{base_slug}-{n}"[:63].strip("-")
+                n += 1
         try:
             docker.create(container, os.path.abspath(code_dir(new_id)),
                           os.path.abspath(os.path.join(
                               bot_dir(new_id), "env")), plan,
-                          startup_file=(b["startup_file"] if "startup_file" in b.keys() else None) or "main.py")
+                          startup_file=(b["startup_file"] if "startup_file" in b.keys() else None) or "main.py",
+                          web_host_port=host_port,
+                          container_port=container_port
+                          if host_port else None)
         except DockerError as e:
             shutil.rmtree(bot_dir(new_id), ignore_errors=True)
             raise HTTPException(502, f"Container create failed: {e}")
-        # Clone keeps the container_port preference but NOT the
-        # web-port allocation/slug: one host port per bot, the
-        # clone must enable its own.
         db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
              "container_name,env_json,expires_at,startup_file,"
-             "container_port,category,egg) "
-             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+             "container_port,category,egg,web_port_enabled,"
+             "web_port,web_slug,web_port_applied,"
+             "container_port_applied) "
+             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
              (new_id, u["id"], (b["name"] + " copy")[:60], b["plan_id"],
               "stopped", container, b["env_json"], b["expires_at"],
               (b["startup_file"] if "startup_file" in b.keys() else None) or "main.py",
-              bot_web_fields(b)["container_port"],
-              (b["category"] if "category" in b.keys() else "bot")
-              or "bot",
-              (b["egg"] if "egg" in b.keys() else "python_bot")
-              or "python_bot"))
+              container_port, category, egg,
+              1 if host_port else 0, host_port, slug, host_port,
+              container_port if host_port else None))
         nb = db.one("SELECT * FROM bots WHERE id=?", (new_id,))
+        if host_port:
+            try:
+                sync_bot_api_proxy(nb)
+            except Exception:
+                pass
+            nb = db.one("SELECT * FROM bots WHERE id=?", (new_id,))
         return {"bot": bot_json(nb),
                 "note": "Clone shares the original expiry date. "
-                        "Web port is not copied; enable it on the "
-                        "clone to get its own port."}
+                        + ("It has its own allocated port and "
+                           "URL." if host_port else
+                           "Web port is not copied; enable it "
+                           "on the clone to get its own port.")}
 
     @app.post("/api/bots/{bot_id}/transfer")
     def transfer_bot(bot_id: str, body: TransferIn,
