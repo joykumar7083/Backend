@@ -22,6 +22,57 @@ from .db import DB
 from .docker_mgr import DockerError, make_docker
 from .realtime import EventBus
 from . import supportkori, webhosting
+from .mailer import SmtpMailer, build_email_html
+
+
+# ---- server categories / eggs (v1.9) ----
+# category "bot" = plain Python bot; category "flask_api" =
+# web API server (web port allocated at creation, code must
+# listen on 0.0.0.0:$PORT). Placeholder + requirements are
+# seeded at creation so the server runs immediately.
+EGGS = {
+    "python_bot": {
+        "category": "bot", "startup": "main.py",
+        "container_port": 5000, "web": False, "requirements": "",
+        "placeholder": (
+            'print("Hello from your YutaHost bot!")\n'
+            'print("Replace main.py with your bot code.")\n'),
+    },
+    "flask": {
+        "category": "flask_api", "startup": "app.py",
+        "container_port": 5000, "web": True,
+        "requirements": "flask\n",
+        "placeholder": (
+            "import os\n\n"
+            "from flask import Flask\n\n"
+            "app = Flask(__name__)\n\n\n"
+            '@app.get("/")\n'
+            "def index():\n"
+            '    return {"ok": True, "service": "YutaHost Flask API"}\n'
+            "\n\n"
+            'if __name__ == "__main__":\n'
+            '    app.run(host="0.0.0.0", '
+            'port=int(os.environ.get("PORT", "5000")))\n'),
+    },
+    "fastapi": {
+        "category": "flask_api", "startup": "main.py",
+        "container_port": 8000, "web": True,
+        "requirements": "fastapi\nuvicorn\n",
+        "placeholder": (
+            "import os\n\n"
+            "import uvicorn\n"
+            "from fastapi import FastAPI\n\n"
+            "app = FastAPI()\n\n\n"
+            '@app.get("/")\n'
+            "def index():\n"
+            '    return {"ok": True, '
+            '"service": "YutaHost FastAPI API"}\n'
+            "\n\n"
+            'if __name__ == "__main__":\n'
+            '    uvicorn.run(app, host="0.0.0.0", '
+            'port=int(os.environ.get("PORT", "8000")))\n'),
+    },
+}
 
 
 def now():
@@ -58,6 +109,29 @@ class AuthIn(BaseModel):
 
 class CreateEmptyIn(BaseModel):
     name: str
+    category: str = "bot"
+    egg: str = "python_bot"
+
+
+class PurchaseIn(BaseModel):
+    plan_id: str
+    category: str = "bot"
+    egg: str = "python_bot"
+    name: str
+    coupon_code: str = ""
+    pay_with: str = "wallet"
+
+
+class EmailVerifyIn(BaseModel):
+    code: str
+
+
+class EmailChangeIn(BaseModel):
+    email: str
+
+
+class EmailNotificationsIn(BaseModel):
+    enabled: bool
 
 
 class WebPortIn(BaseModel):
@@ -81,13 +155,16 @@ class OrderIn(BaseModel):
 
 
 def create_app(cfg=None, docker=None, sk_transport=None,
-               tg_transport=None, gh_transport=None, db_admin=None):
+               tg_transport=None, gh_transport=None, db_admin=None,
+               mailer=None):
     cfg = cfg or Config()
     db = DB(cfg.db_path)
     docker = docker or make_docker(cfg)
     db_admin = db_admin or webhosting.MysqlDbAdmin(cfg)
+    mailer = mailer or SmtpMailer(cfg)
     app = FastAPI(title="Bot Hosting Backend")
     app.state.cfg, app.state.db, app.state.docker = cfg, db, docker
+    app.state.mailer = mailer
     bus = EventBus()  # in-process; single uvicorn worker only
     app.state.bus = bus
     login_attempts = {}  # key -> [timestamps]
@@ -107,7 +184,11 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 "trial_used": bool(u["trial_used"]) if "trial_used" in keys else False,
                 "referral_code": u["referral_code"] if "referral_code" in keys else None,
                 "pending_plan_id": u["pending_plan_id"] if "pending_plan_id" in keys else None,
-                "telegram_linked": bool(u["telegram_chat_id"]) if "telegram_chat_id" in keys else False}
+                "telegram_linked": bool(u["telegram_chat_id"]) if "telegram_chat_id" in keys else False,
+                "email_verified": bool(u["email_verified"]) if "email_verified" in keys else False,
+                "email_notifications": bool(u["email_notifications"]) if "email_notifications" in keys else True,
+                "email_configured": bool(getattr(mailer, "configured", False)),
+                "email_required": bool(getattr(mailer, "configured", False)) and not (bool(u["email_verified"]) if "email_verified" in keys else False)}
 
     def new_referral_code():
         for _ in range(20):
@@ -363,6 +444,10 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                               and parse_dt(b["expires_at"]) else None),
                 "kind": (b["kind"] if "kind" in b.keys() else "bot")
                         or "bot",
+                "category": (b["category"] if "category" in b.keys()
+                             else "bot") or "bot",
+                "egg": (b["egg"] if "egg" in b.keys()
+                        else "python_bot") or "python_bot",
                 "subdomain": (b["subdomain"]
                               if "subdomain" in b.keys() else None),
                 "url": (webhosting.site_url(
@@ -540,6 +625,139 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             return telegram_send(u["telegram_chat_id"], text)
         return False
 
+    # ---- email (SMTP, v1.9) ----
+    def _mail_send(to, subject, text, html=None):
+        """Call mailer.send with html when it accepts it (real
+        SmtpMailer and test fakes do); older 3-arg fakes still
+        work. Never raises."""
+        try:
+            import inspect
+            params = inspect.signature(mailer.send).parameters
+            accepts_html = "html" in params or any(
+                v.kind == inspect.Parameter.VAR_KEYWORD
+                for v in params.values())
+        except (TypeError, ValueError):
+            accepts_html = True
+        try:
+            if accepts_html:
+                return bool(mailer.send(to, subject, text, html=html))
+            return bool(mailer.send(to, subject, text))
+        except Exception:
+            return False
+
+    def _log_email(user_id, kind, to_addr, subject, status):
+        try:
+            db.x("INSERT INTO email_log(user_id,kind,to_addr,subject,"
+                 "status) VALUES(?,?,?,?,?)",
+                 (user_id, kind, to_addr, subject, status))
+        except Exception:
+            pass
+
+    def email_notify(user_id, kind, subject, body, details=None):
+        """Notification email (payment/server/renew/expiry/crash).
+        Respects the user's email_notifications toggle. Logs
+        sent/failed/disabled/skipped, never raises. Verification
+        codes do NOT go through here (toggle must not block
+        them)."""
+        try:
+            u = db.one("SELECT * FROM users WHERE id=?", (user_id,))
+            if not u:
+                return False
+            to = u["email"]
+            if not getattr(mailer, "configured", False):
+                _log_email(user_id, kind, to, subject, "disabled")
+                return False
+            toggle = u["email_notifications"] \
+                if "email_notifications" in u.keys() else 1
+            if not toggle or not to:
+                _log_email(user_id, kind, to, subject, "skipped")
+                return False
+            html = build_email_html(
+                subject, body, kind=kind, details=details,
+                support_email=getattr(cfg, "smtp_from", None))
+            sent = _mail_send(to, subject, body, html=html)
+            _log_email(user_id, kind, to, subject,
+                       "sent" if sent else "failed")
+            return sent
+        except Exception:
+            return False
+
+    def _code_hash(user_id, code):
+        return hashlib.sha256(
+            f"{user_id}:{code}".encode()).hexdigest()
+
+    def send_verification_code(u):
+        """Generate + store (hashed, 15 min) + mail a 6-digit
+        code. Returns (sent_bool, message)."""
+        subject = "Your YutaHost verification code"
+        if not getattr(mailer, "configured", False):
+            _log_email(u["id"], "verify", u["email"], subject,
+                       "disabled")
+            return False, ("Email verification is not configured "
+                           "on the server yet.")
+        code = f"{secrets.randbelow(1000000):06d}"
+        db.x("INSERT INTO email_codes(user_id,code_hash,expires_at,"
+             "attempts,last_sent_at) VALUES(?,?,?,0,?) "
+             "ON CONFLICT(user_id) DO UPDATE SET "
+             "code_hash=excluded.code_hash, "
+             "expires_at=excluded.expires_at, attempts=0, "
+             "last_sent_at=excluded.last_sent_at",
+             (u["id"], _code_hash(u["id"], code),
+              iso(now() + timedelta(minutes=15)), iso(now())))
+        body = (f"Hi {u['name']},\n\n"
+                f"Your YutaHost verification code is {code}.\n\n"
+                "Enter this code in the app to verify your email. "
+                "It expires in 15 minutes.\n\n"
+                "If you did not request this, ignore this email.")
+        html = build_email_html(
+            subject, body, kind="verify", code=code,
+            support_email=getattr(cfg, "smtp_from", None))
+        sent = _mail_send(u["email"], subject, body, html=html)
+        _log_email(u["id"], "verify", u["email"], subject,
+                   "sent" if sent else "failed")
+        if sent:
+            return True, "Verification code sent to your email."
+        return False, ("Could not send the verification email. "
+                       "Try again in a minute.")
+
+    def require_verified(u):
+        """Buying/creating is restricted until the email is
+        verified - but only when SMTP is actually configured
+        (otherwise nobody could verify, so no restriction and
+        email_configured=false says so honestly). Login, lists,
+        existing-server start/stop/files and renew are never
+        blocked here."""
+        verified = bool(u["email_verified"]) \
+            if "email_verified" in u.keys() else False
+        if getattr(mailer, "configured", False) and not verified:
+            raise HTTPException(
+                403, "Verify your email first to buy or create a "
+                     "server. Check your inbox for the "
+                     "verification code, or request a new one "
+                     "in the app.")
+
+    def validate_egg(category, egg):
+        info = EGGS.get(egg or "")
+        if not info:
+            raise HTTPException(400, f"Unknown egg '{egg}'")
+        if info["category"] != category:
+            raise HTTPException(
+                400, f"Egg '{egg}' does not match category "
+                     f"'{category}'")
+        return info
+
+    def resolve_egg(body):
+        """category/egg from a request body, inferring the
+        missing half when only one was sent."""
+        category = getattr(body, "category", "bot") or "bot"
+        egg = getattr(body, "egg", "python_bot") or "python_bot"
+        fields = getattr(body, "model_fields_set", set()) or set()
+        if "egg" not in fields and category == "flask_api":
+            egg = "flask"
+        if "category" not in fields and egg in EGGS:
+            category = EGGS[egg]["category"]
+        return category, egg, validate_egg(category, egg)
+
     def telegram_poll_once():
         """Link flow: user sends '/start CODE' to the bot; we poll
         getUpdates (no webhook needed). No-op without a bot token."""
@@ -670,8 +888,135 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                  ("crashed" if preserve_running and was_running
                   else "stopped", b["id"]))
 
+    def create_server_record(u, plan, name, category, egg, expires,
+                             seed=True):
+        """Create one server (bot or flask_api) for a user whose
+        plan/expiry the caller already settled. Seeds the egg
+        placeholder + requirements.txt, allocates web port+slug
+        BEFORE insert for flask_api, creates the container with
+        the publish spec, inserts the row, syncs the API proxy,
+        publishes bot_status created and emails server_created.
+        On failure: files removed, no row (port freed by having
+        no row), HTTPException raised. Returns the bot row.
+        seed=False keeps a python_bot create-empty truly empty
+        (upload later); web eggs always seed so they can run."""
+        info = validate_egg(category, egg)
+        name = (name or "").strip()[:60]
+        if not name:
+            raise HTTPException(400, "Server name is required")
+        total = db.one("SELECT COUNT(*) c FROM bots")["c"]
+        if total >= cfg.max_bots:
+            raise HTTPException(503, "Server full, new servers paused")
+        bot_id = "bot_" + secrets.token_hex(6)
+        try:
+            os.makedirs(code_dir(bot_id), exist_ok=True)
+            if seed or info["web"]:
+                with open(os.path.join(code_dir(bot_id),
+                                       info["startup"]), "w") as fh:
+                    fh.write(info["placeholder"])
+                if info["requirements"]:
+                    with open(os.path.join(code_dir(bot_id),
+                                           "requirements.txt"),
+                              "w") as fh:
+                        fh.write(info["requirements"])
+            env_file = write_env(bot_id, {})
+            host_port, slug = None, None
+            container_port = info["container_port"]
+            if info["web"]:
+                host_port = allocate_web_port()
+                base_slug = webhosting.bot_api_slug(name, bot_id)
+                slug, n = base_slug, 2
+                while db.one("SELECT id FROM bots WHERE web_slug=?",
+                             (slug,)):
+                    slug = f"{base_slug}-{n}"[:63].strip("-")
+                    n += 1
+            container = f"bh-{bot_id}"
+            try:
+                docker.create(
+                    container, os.path.abspath(code_dir(bot_id)),
+                    os.path.abspath(env_file), plan,
+                    startup_file=info["startup"],
+                    web_host_port=host_port,
+                    container_port=container_port if host_port
+                    else None)
+            except Exception as e:
+                raise HTTPException(
+                    502, f"Container create failed: {e}")
+            try:
+                db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
+                     "container_name,env_json,expires_at,startup_file,"
+                     "category,egg,web_port_enabled,web_port,"
+                     "container_port,web_slug,web_port_applied,"
+                     "container_port_applied) "
+                     "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (bot_id, u["id"], name, plan["id"], "stopped",
+                      container, "{}", expires, info["startup"],
+                      category, egg, 1 if host_port else 0, host_port,
+                      container_port, slug, host_port,
+                      container_port if host_port else None))
+            except Exception:
+                try:
+                    docker.remove(container)
+                except Exception:
+                    pass
+                raise
+        except Exception:
+            shutil.rmtree(bot_dir(bot_id), ignore_errors=True)
+            raise
+        b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        if host_port:
+            try:
+                sync_bot_api_proxy(b)
+            except Exception:
+                pass  # server exists; proxy re-syncs on restart
+            b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        bus.publish(u["id"], "bot_status",
+                    {"bot_id": bot_id, "status": "stopped",
+                     "action": "created"})
+        fields = bot_web_fields(b)
+        details = [("Server", name), ("Plan", plan["name"]),
+                   ("Category", category), ("Egg", egg),
+                   ("Expires", expires or "-")]
+        if fields["web_url"]:
+            details.append(("API URL", fields["web_url"]))
+        email_notify(
+            u["id"], "server_created",
+            f"Your YutaHost server '{name}' is ready",
+            f"Hi {u['name']},\n\n"
+            f"Your server '{name}' ({category} / {egg}) on the "
+            f"{plan['name']} plan has been created and expires "
+            f"on {expires} UTC.\n\n"
+            "Open the app to upload your code, edit files and "
+            "start your server.",
+            details=details)
+        return b
+
+    def apply_plan_for_server(user, plan):
+        """Set the account plan for a server purchase: extend
+        when the same plan is still active, else start now.
+        Returns the new expiry (server expires at the same
+        time). Caller saves the old plan fields to roll back
+        if server creation then fails."""
+        same_active = user["plan_id"] == plan["id"] and \
+            plan_active(user)
+        expires = extend_expiry(
+            user["plan_expires_at"] if same_active else None,
+            plan["days"])
+        db.x("UPDATE users SET plan_id=?, plan_name=?, "
+             "plan_expires_at=?, pending_plan_id=NULL WHERE id=?",
+             (plan["id"], plan["name"], expires, user["id"]))
+        return expires
+
+    def restore_plan(user_id, old):
+        db.x("UPDATE users SET plan_id=?, plan_name=?, "
+             "plan_expires_at=?, pending_plan_id=? WHERE id=?",
+             (old["plan_id"], old["plan_name"],
+              old["plan_expires_at"], old["pending_plan_id"],
+              user_id))
+
     def referral_commission(o):
-        if o["purpose"] not in ("plan", "renew", "upgrade"):
+        if o["purpose"] not in ("plan", "renew", "upgrade",
+                                "server_create"):
             return
         if not o["amount_bdt"] or o["amount_bdt"] <= 0:
             return
@@ -699,7 +1044,62 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         except Exception:
             meta = {}
         record_coupon_use(o)
-        if o["purpose"] == "wallet_topup":
+        create_failed = False
+        if o["purpose"] == "server_create" and o["plan_id"] in PLANS:
+            # Idempotent: wallet purchase already created the
+            # server and set the plan before recording the paid
+            # order (meta.created_bot_id), so only coupon /
+            # referral / payment email below still run. Online
+            # purchase creates exactly here, once - the webhook
+            # atomic claim means a duplicate webhook never
+            # reaches fulfill again, so no second server.
+            if not meta.get("created_bot_id"):
+                pending = meta.get("pending_server") or meta
+                plan = PLANS[o["plan_id"]]
+                user = db.one("SELECT * FROM users WHERE id=?",
+                              (o["user_id"],))
+                expires = apply_plan_for_server(user, plan)
+                try:
+                    b = create_server_record(
+                        user, plan, pending.get("name") or "my-server",
+                        pending.get("category") or "bot",
+                        pending.get("egg") or "python_bot", expires)
+                    meta["created_bot_id"] = b["id"]
+                    meta["bot_id"] = b["id"]
+                    meta["category"] = pending.get("category")
+                    meta["egg"] = pending.get("egg")
+                except Exception as e:
+                    # Paid but could not create (e.g. web ports
+                    # full): refund amount+discount to wallet,
+                    # roll the plan back, keep the order paid
+                    # with the honest error in meta. The user
+                    # can buy again with wallet balance.
+                    create_failed = True
+                    restore_plan(o["user_id"], user)
+                    refund = (o["amount_bdt"] or 0) + \
+                        (o["discount_bdt"] or 0)
+                    if refund > 0:
+                        credit(o["user_id"], refund,
+                               "refund_server_create", o["id"])
+                    meta["create_error"] = str(
+                        getattr(e, "detail", e))
+                    email_notify(
+                        o["user_id"], "server_create_failed",
+                        "YutaHost server could not be created - "
+                        "refunded to wallet",
+                        f"Hi {user['name']},\n\n"
+                        "Your payment was confirmed but your "
+                        "server could not be created right now "
+                        f"({meta['create_error']}). BDT {refund} "
+                        "has been refunded to your wallet "
+                        "balance. You can buy the server again "
+                        "with wallet balance from the app.",
+                        details=[("Order", o["id"]),
+                                 ("Refunded to wallet",
+                                  f"BDT {refund}")])
+                db.x("UPDATE orders SET meta_json=? WHERE id=?",
+                     (json.dumps(meta), o["id"]))
+        elif o["purpose"] == "wallet_topup":
             credit(o["user_id"], (o["amount_bdt"] or 0) + (o["discount_bdt"] or 0), "wallet_topup", o["id"])
         elif o["purpose"] in ("plan", "renew") and o["plan_id"] in PLANS:
             plan = PLANS[o["plan_id"]]
@@ -760,6 +1160,31 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         telegram_notify(o["user_id"],
                         f"Payment confirmed: BDT {o['amount_bdt']} "
                         f"({o['purpose']}). Order {o['id']}")
+        if not create_failed:
+            # Payment success email for every purpose; a renew
+            # order's email doubles as the renew-success email
+            # (wallet renew reaches here via wallet_paid_order).
+            is_renew = o["purpose"] == "renew"
+            email_notify(
+                o["user_id"],
+                "renew_success" if is_renew else "payment_success",
+                ("YutaHost plan renewed" if is_renew
+                 else "YutaHost payment confirmed"),
+                f"Hi {fresh['name']},\n\n"
+                + (f"Your {fresh['plan_name']} plan has been "
+                   f"renewed. New expiry: "
+                   f"{fresh['plan_expires_at']} UTC.\n\n"
+                   if is_renew else
+                   "Your payment has been confirmed.\n\n")
+                + "Thank you for using YutaHost.",
+                details=[("Amount", f"BDT {o['amount_bdt']}"),
+                         ("Purpose", o["purpose"]),
+                         ("Order", o["id"]),
+                         ("Plan", fresh["plan_name"]),
+                         ("Plan expires",
+                          fresh["plan_expires_at"] or "-"),
+                         ("Wallet balance",
+                          f"BDT {fresh['balance_bdt']}")])
 
     def upgrade_charge(u, target):
         """Prorated upgrade charge in whole BDT (ceil)."""
@@ -791,9 +1216,13 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                    (body.name.strip() or "User", email,
                     hash_pw(body.password), new_referral_code(), referred_by))
         u = db.one("SELECT * FROM users WHERE id=?", (cur.lastrowid,))
+        sent = False
+        if getattr(mailer, "configured", False):
+            sent, _msg = send_verification_code(u)
         return {"token": make_token(
                     u, request.headers.get("user-agent", "")),
-                "user": user_json(u)}
+                "user": user_json(u),
+                "email_verification_sent": sent}
 
     @app.post("/api/auth/login")
     def login(body: AuthIn, request: Request):
@@ -818,6 +1247,105 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     def me(u=Depends(current_user)):
         return {"user": user_json(u)}
 
+    # ---- email verification / notifications ----
+    @app.post("/api/auth/email/send-code")
+    def email_send_code(u=Depends(current_user)):
+        if "email_verified" in u.keys() and u["email_verified"]:
+            raise HTTPException(400, "Email is already verified")
+        if not getattr(mailer, "configured", False):
+            raise HTTPException(
+                503, "Email verification is not configured on "
+                     "the server yet, so no code can be sent.")
+        row = db.one("SELECT * FROM email_codes WHERE user_id=?",
+                     (u["id"],))
+        if row and row["last_sent_at"]:
+            last = parse_dt(row["last_sent_at"])
+            if last:
+                wait = 60 - int((now() - last).total_seconds())
+                if wait > 0:
+                    raise HTTPException(
+                        429, f"Please wait {wait} seconds before "
+                             "requesting another code")
+        sent, msg = send_verification_code(u)
+        if not sent:
+            raise HTTPException(502, msg)
+        return {"ok": True, "sent": True,
+                "email_verification_sent": True, "message": msg,
+                "user": user_json(u)}
+
+    @app.post("/api/auth/email/verify")
+    def email_verify(body: EmailVerifyIn, u=Depends(current_user)):
+        if "email_verified" in u.keys() and u["email_verified"]:
+            return {"ok": True, "user": user_json(u)}
+        row = db.one("SELECT * FROM email_codes WHERE user_id=?",
+                     (u["id"],))
+        if not row:
+            raise HTTPException(
+                400, "No verification code pending. Request a "
+                     "new code first.")
+        expires = parse_dt(row["expires_at"])
+        if not expires or expires <= now():
+            db.x("DELETE FROM email_codes WHERE user_id=?",
+                 (u["id"],))
+            raise HTTPException(
+                400, "Verification code expired. Request a new "
+                     "code.")
+        if (row["attempts"] or 0) >= 5:
+            db.x("DELETE FROM email_codes WHERE user_id=?",
+                 (u["id"],))
+            raise HTTPException(
+                400, "Too many wrong attempts. Request a new "
+                     "code.")
+        code = (body.code or "").strip()
+        if not hmac.compare_digest(_code_hash(u["id"], code),
+                                   row["code_hash"] or ""):
+            attempts = (row["attempts"] or 0) + 1
+            if attempts >= 5:
+                db.x("DELETE FROM email_codes WHERE user_id=?",
+                     (u["id"],))
+                raise HTTPException(
+                    400, "Wrong code. Too many attempts, the "
+                         "code is no longer valid. Request a "
+                         "new code.")
+            db.x("UPDATE email_codes SET attempts=? WHERE user_id=?",
+                 (attempts, u["id"]))
+            raise HTTPException(
+                400, f"Wrong code. {5 - attempts} attempts left.")
+        db.x("UPDATE users SET email_verified=1 WHERE id=?",
+             (u["id"],))
+        db.x("DELETE FROM email_codes WHERE user_id=?", (u["id"],))
+        fresh = db.one("SELECT * FROM users WHERE id=?", (u["id"],))
+        return {"ok": True, "user": user_json(fresh)}
+
+    @app.post("/api/auth/email/change")
+    def email_change(body: EmailChangeIn, u=Depends(current_user)):
+        email = (body.email or "").strip().lower()
+        if not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", email):
+            raise HTTPException(400, "Valid email needed")
+        other = db.one("SELECT id FROM users WHERE email=? AND id<>?",
+                       (email, u["id"]))
+        if other:
+            raise HTTPException(400, "Email already registered")
+        db.x("UPDATE users SET email=?, email_verified=0 WHERE id=?",
+             (email, u["id"]))
+        db.x("DELETE FROM email_codes WHERE user_id=?", (u["id"],))
+        fresh = db.one("SELECT * FROM users WHERE id=?", (u["id"],))
+        sent = False
+        if getattr(mailer, "configured", False):
+            sent, _msg = send_verification_code(fresh)
+        return {"ok": True, "user": user_json(fresh),
+                "email_verification_sent": sent}
+
+    @app.put("/api/account/email-notifications")
+    def email_notifications_toggle(
+            body: EmailNotificationsIn, u=Depends(current_user)):
+        db.x("UPDATE users SET email_notifications=? WHERE id=?",
+             (1 if body.enabled else 0, u["id"]))
+        fresh = db.one("SELECT * FROM users WHERE id=?", (u["id"],))
+        return {"ok": True, "enabled": body.enabled,
+                "email_notifications": body.enabled,
+                "user": user_json(fresh)}
+
     @app.get("/health")
     def health():
         return {"ok": True}
@@ -826,6 +1354,11 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     @app.post("/api/orders")
     def create_order(body: OrderIn, u=Depends(current_user)):
         purpose = body.purpose or "wallet_topup"
+        # Buying restricted until verified; wallet_topup (prepare
+        # balance) and renew (keep an existing server) allowed.
+        if purpose in ("plan", "server_create", "upgrade") or \
+                (purpose == "wallet_topup" and body.plan_id):
+            require_verified(u)
         plan_id = body.plan_id
         if purpose == "plan" or (purpose == "wallet_topup" and plan_id):
             plan = PLANS.get(plan_id or "")
@@ -945,8 +1478,12 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     async def upload_bot(name: str = Form(...), plan_id: str = Form(...),
                          env: str = Form("{}"),
                          startup_file: str = Form(""),
+                         category: str = Form("bot"),
+                         egg: str = Form("python_bot"),
                          file: UploadFile = File(...),
                          u=Depends(current_user)):
+        require_verified(u)
+        egg_info = validate_egg(category, egg)
         plan = PLANS.get(plan_id)
         if not plan:
             raise HTTPException(400, "Unknown plan")
@@ -969,6 +1506,7 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         total = db.one("SELECT COUNT(*) c FROM bots")["c"]
         if total >= cfg.max_bots:
             raise HTTPException(503, "Server full, new bots paused")
+        web_host_port = allocate_web_port() if egg_info["web"] else None
         # Payment gate: active matching/bigger plan, else wallet balance.
         expires = None
         if plan_active(u) and u["plan_id"] in PLANS and \
@@ -1014,28 +1552,66 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 f.write(f"{k}={v}\n")
         os.chmod(env_file, 0o600)
         container = f"bh-{bot_id}"
+        slug = None
+        if web_host_port:
+            base_slug = webhosting.bot_api_slug(
+                name.strip()[:60] or "my-bot", bot_id)
+            slug, n = base_slug, 2
+            while db.one("SELECT id FROM bots WHERE web_slug=?",
+                         (slug,)):
+                slug = f"{base_slug}-{n}"[:63].strip("-")
+                n += 1
         try:
             docker.create(container, os.path.abspath(code_dir),
                           os.path.abspath(env_file), plan,
-                          startup_file=chosen_startup)
+                          startup_file=chosen_startup,
+                          web_host_port=web_host_port,
+                          container_port=egg_info["container_port"]
+                          if web_host_port else None)
         except DockerError as e:
             raise HTTPException(502, f"Container create failed: {e}")
         db.x("INSERT INTO bots(id,user_id,name,plan_id,status,container_name,"
-             "env_json,expires_at,startup_file) VALUES(?,?,?,?,?,?,?,?,?)",
+             "env_json,expires_at,startup_file,category,egg,"
+             "web_port_enabled,web_port,container_port,web_slug,"
+             "web_port_applied,container_port_applied) "
+             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
              (bot_id, u["id"], name.strip()[:60] or "my-bot", plan_id,
               "stopped", container,
               json.dumps({k: "***" for k in env_vars}), expires,
-              chosen_startup))
+              chosen_startup, category, egg,
+              1 if web_host_port else 0, web_host_port,
+              egg_info["container_port"], slug, web_host_port,
+              egg_info["container_port"] if web_host_port else None))
         b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
+        if web_host_port:
+            try:
+                sync_bot_api_proxy(b)
+            except Exception:
+                pass
+            b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
         bus.publish(u["id"], "bot_status",
                     {"bot_id": bot_id, "status": "stopped",
                      "action": "created"})
+        email_notify(u["id"], "server_created",
+                     f"Your YutaHost server '{b['name']}' is ready",
+                     f"Hi {u['name']},\n\nYour server "
+                     f"'{b['name']}' ({category} / {egg}) has "
+                     f"been created and expires on {expires} UTC.",
+                     details=[("Server", b["name"]),
+                              ("Plan", plan["name"]),
+                              ("Category", category), ("Egg", egg),
+                              ("Expires", expires or "-")])
         return {"bot": bot_json(b)}
 
     @app.post("/api/bots/create-empty")
     def create_empty_bot(body: CreateEmptyIn,
                          u=Depends(current_user)):
-        """Pterodactyl-style: name only, empty server, upload later."""
+        """Pterodactyl-style: name only, empty server, upload
+        later. flask_api eggs seed a runnable placeholder +
+        requirements and allocate the web port immediately;
+        python_bot stays truly empty (seed=False)."""
+        require_verified(u)
+        category, egg, _info = resolve_egg(body)
         name = (body.name or "").strip()[:60]
         if not name:
             raise HTTPException(400, "Server name is required")
@@ -1043,31 +1619,119 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             raise HTTPException(
                 402, "Buy a plan first to create a server")
         plan = PLANS[u["plan_id"]]
-        total = db.one("SELECT COUNT(*) c FROM bots")["c"]
-        if total >= cfg.max_bots:
-            raise HTTPException(503, "Server full, new bots paused")
-        bot_id = "bot_" + secrets.token_hex(6)
-        os.makedirs(code_dir(bot_id), exist_ok=True)
-        env_file = write_env(bot_id, {})
-        container = f"bh-{bot_id}"
-        try:
-            docker.create(container,
-                          os.path.abspath(code_dir(bot_id)),
-                          os.path.abspath(env_file), plan,
-                          startup_file="main.py")
-        except DockerError as e:
-            raise HTTPException(502, f"Container create failed: {e}")
-        db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
-             "container_name,env_json,expires_at,startup_file) "
-             "VALUES(?,?,?,?,?,?,?,?,?)",
-             (bot_id, u["id"], name, u["plan_id"], "stopped",
-              container, "{}", u["plan_expires_at"], "main.py"))
-        b = db.one("SELECT * FROM bots WHERE id=?", (bot_id,))
-        bus.publish(u["id"], "bot_status",
-                    {"bot_id": bot_id, "status": "stopped",
-                     "action": "created"})
+        b = create_server_record(u, plan, name, category, egg,
+                                 u["plan_expires_at"], seed=False)
         return {"bot": bot_json(b)}
 
+    @app.post("/api/servers/purchase")
+    def purchase_server(body: PurchaseIn, u=Depends(current_user)):
+        """Buy a plan + create the server in one step (v1.9).
+        pay_with=wallet: atomic debit, then create; create
+        failure refunds. pay_with=online: pending SupportKori
+        order, server created only by the paid webhook
+        (fulfill_order), never on redirect. No double charge:
+        webhook atomic claim + meta.created_bot_id idempotency."""
+        require_verified(u)
+        plan = PLANS.get(body.plan_id)
+        if not plan or body.plan_id == "trial":
+            raise HTTPException(400, "Unknown plan")
+        category, egg, _info = resolve_egg(body)
+        name = (body.name or "").strip()[:60]
+        if not name:
+            raise HTTPException(400, "Server name is required")
+        if body.pay_with not in ("wallet", "online"):
+            raise HTTPException(
+                400, "pay_with must be 'wallet' or 'online'")
+        coupon, discount = coupon_discount(body.coupon_code,
+                                           plan["price_bdt"])
+        amount = plan["price_bdt"] - discount
+        if body.pay_with == "wallet":
+            bal = debit_if(u["id"], amount, "server_create",
+                           body.plan_id)
+            if bal is None:
+                raise HTTPException(
+                    402, "Not enough wallet balance. Add balance "
+                         "or pay by gateway payment instead.")
+            expires = apply_plan_for_server(u, plan)
+            try:
+                b = create_server_record(u, plan, name, category,
+                                         egg, expires)
+            except Exception as e:
+                restore_plan(u["id"], u)
+                if amount > 0:
+                    credit(u["id"], amount, "refund_server_create",
+                           body.plan_id)
+                raise HTTPException(
+                    502, "Server could not be created, wallet "
+                         f"refunded: {getattr(e, 'detail', e)}")
+            order_id = "ord_" + secrets.token_hex(8)
+            db.x("INSERT INTO orders(id,user_id,purpose,plan_id,"
+                 "amount_bdt,status,paid_at,coupon_code,"
+                 "discount_bdt,meta_json) "
+                 "VALUES(?,?,?,?,?,'paid',?,?,?,?)",
+                 (order_id, u["id"], "server_create", body.plan_id,
+                  amount, iso(now()),
+                  coupon["code"] if coupon else None, discount,
+                  json.dumps({"bot_id": b["id"],
+                              "created_bot_id": b["id"],
+                              "category": category, "egg": egg})))
+            # Coupon use + referral + payment email; creation is
+            # skipped inside via meta.created_bot_id.
+            fulfill_order(db.one("SELECT * FROM orders WHERE id=?",
+                                 (order_id,)))
+            fresh = db.one("SELECT * FROM users WHERE id=?",
+                           (u["id"],))
+            b = db.one("SELECT * FROM bots WHERE id=?", (b["id"],))
+            return {"ok": True, "bot": bot_json(b),
+                    "balance": fresh["balance_bdt"],
+                    "order_id": order_id, "amount": amount,
+                    "discount": discount, "status": "paid"}
+        # pay_with == "online"
+        order_id = "ord_" + secrets.token_hex(8)
+        db.x("INSERT INTO orders(id,user_id,purpose,plan_id,"
+             "amount_bdt,coupon_code,discount_bdt,meta_json) "
+             "VALUES(?,?,?,?,?,?,?,?)",
+             (order_id, u["id"], "server_create", body.plan_id,
+              amount, coupon["code"] if coupon else None, discount,
+              json.dumps({"pending_server": {
+                  "plan_id": body.plan_id, "category": category,
+                  "egg": egg, "name": name},
+                  "category": category, "egg": egg})))
+        if amount <= 0:
+            db.x("UPDATE orders SET status='paid', paid_at=? "
+                 "WHERE id=? AND status='pending'",
+                 (iso(now()), order_id))
+            fulfill_order(db.one("SELECT * FROM orders WHERE id=?",
+                                 (order_id,)))
+            o = db.one("SELECT * FROM orders WHERE id=?",
+                       (order_id,))
+            meta = json.loads(o["meta_json"] or "{}")
+            bot = None
+            if meta.get("created_bot_id"):
+                row = db.one("SELECT * FROM bots WHERE id=?",
+                             (meta["created_bot_id"],))
+                bot = bot_json(row) if row else None
+            return {"ok": True, "order_id": order_id,
+                    "payment_url": "", "amount": 0,
+                    "discount": discount, "status": "paid",
+                    "bot": bot}
+        try:
+            url = supportkori.create_payment(
+                cfg, amount, order_id, u["name"], u["email"],
+                transport=sk_transport)
+        except supportkori.SupportKoriError as e:
+            db.x("UPDATE orders SET status='failed' WHERE id=?",
+                 (order_id,))
+            bus.publish(u["id"], "order_failed",
+                        {"order_id": order_id, "status": "failed",
+                         "amount": amount})
+            raise HTTPException(
+                502, f"Payment could not be created: {e}")
+        db.x("UPDATE orders SET payment_url=? WHERE id=?",
+             (url, order_id))
+        return {"order_id": order_id, "payment_url": url,
+                "amount": amount, "discount": discount,
+                "status": "pending"}
 
     # ---- websites (PHP/Laravel web hosting) ----
     # Websites share the bots table (kind='website') so wallet,
@@ -1087,6 +1751,7 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     @app.post("/api/websites/create")
     def create_website(body: CreateEmptyIn,
                        u=Depends(current_user)):
+        require_verified(u)
         name = (body.name or "").strip()[:60]
         if not name:
             raise HTTPException(400, "Website name is required")
@@ -1135,11 +1800,12 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 502, f"Website container create failed: {e}")
         db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
              "container_name,env_json,expires_at,startup_file,kind,"
-             "subdomain,host_port,docroot) "
-             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+             "subdomain,host_port,docroot,category,egg) "
+             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
              (site_id, u["id"], name, u["plan_id"], "stopped",
               container, "{}", u["plan_expires_at"], "index.php",
-              "website", subdomain, host_port, ""))
+              "website", subdomain, host_port, "",
+              "website", "php"))
         if web_base_domain():
             webhosting.write_nginx_conf(
                 cfg.nginx_sites_dir, subdomain, web_base_domain(),
@@ -1877,6 +2543,7 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     @app.post("/api/plan/buy-wallet")
     def buy_plan_wallet(body: UpgradeIn, u=Depends(current_user)):
         """Buy a plan from wallet balance (no gateway round-trip)."""
+        require_verified(u)
         plan = PLANS.get(body.plan_id)
         if not plan or body.plan_id == "trial":
             raise HTTPException(400, "Unknown plan")
@@ -1939,6 +2606,7 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     def upgrade_wallet(body: UpgradeIn, u=Depends(current_user)):
         """Wallet upgrade (prorated). Gateway: POST /api/orders
         purpose='upgrade'. Container limits are recreated."""
+        require_verified(u)
         plan = PLANS.get(body.plan_id)
         if not plan or body.plan_id == "trial":
             raise HTTPException(400, "Unknown plan")
@@ -2312,11 +2980,16 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         # clone must enable its own.
         db.x("INSERT INTO bots(id,user_id,name,plan_id,status,"
              "container_name,env_json,expires_at,startup_file,"
-             "container_port) VALUES(?,?,?,?,?,?,?,?,?,?)",
+             "container_port,category,egg) "
+             "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
              (new_id, u["id"], (b["name"] + " copy")[:60], b["plan_id"],
               "stopped", container, b["env_json"], b["expires_at"],
               (b["startup_file"] if "startup_file" in b.keys() else None) or "main.py",
-              bot_web_fields(b)["container_port"]))
+              bot_web_fields(b)["container_port"],
+              (b["category"] if "category" in b.keys() else "bot")
+              or "bot",
+              (b["egg"] if "egg" in b.keys() else "python_bot")
+              or "python_bot"))
         nb = db.one("SELECT * FROM bots WHERE id=?", (new_id,))
         return {"bot": bot_json(nb),
                 "note": "Clone shares the original expiry date. "
@@ -2799,6 +3472,7 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     # ---- GitHub import (public repo; optional one-time token) ----
     @app.post("/api/bots/github")
     def github_import(body: GithubIn, u=Depends(current_user)):
+        require_verified(u)
         plan = PLANS.get(body.plan_id)
         if not plan or body.plan_id == "trial":
             raise HTTPException(400, "Unknown plan")
@@ -2910,8 +3584,25 @@ def create_app(cfg=None, docker=None, sk_transport=None,
 
     @app.get("/api/admin/users", dependencies=[Depends(admin)])
     def admin_users():
-        return {"users": [dict(r) | {"password_hash": "***"} for r in
-                          db.q("SELECT * FROM users ORDER BY id DESC")]}
+        users = []
+        for r in db.q("SELECT * FROM users ORDER BY id DESC"):
+            d = dict(r) | {"password_hash": "***"}
+            d["email_verified"] = bool(d.get("email_verified"))
+            d["email_notifications"] = bool(
+                d.get("email_notifications", 1))
+            users.append(d)
+        return {"users": users}
+
+    @app.post("/api/admin/users/{user_id}/verify-email",
+              dependencies=[Depends(admin)])
+    def admin_verify_email(user_id: int):
+        cur = db.x("UPDATE users SET email_verified=1 WHERE id=?",
+                   (user_id,))
+        if cur.rowcount != 1:
+            raise HTTPException(404, "User not found")
+        db.x("DELETE FROM email_codes WHERE user_id=?", (user_id,))
+        return {"ok": True, "user_id": user_id,
+                "email_verified": True}
 
     @app.get("/api/admin/bots", dependencies=[Depends(admin)])
     def admin_bots():
@@ -2981,6 +3672,11 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             "open_tickets": one("SELECT COUNT(*) FROM tickets "
                                 "WHERE status!='closed'"),
             "total_balance_bdt": one("SELECT SUM(balance_bdt) FROM users"),
+            "users_unverified": one(
+                "SELECT COUNT(*) FROM users "
+                "WHERE COALESCE(email_verified,0)=0"),
+            "email_configured": bool(
+                getattr(mailer, "configured", False)),
         }
 
     class AdminPlanIn(BaseModel):
@@ -3301,6 +3997,14 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             telegram_notify(u["id"],
                             f"Auto-renewed {plan['name']} plan. "
                             f"New expiry {expires} UTC.")
+            email_notify(
+                u["id"], "renew_success", "YutaHost plan renewed",
+                f"Hi {u['name']},\n\nYour {plan['name']} plan "
+                f"has been auto-renewed from your wallet "
+                f"balance. New expiry: {expires} UTC.",
+                details=[("Plan", plan["name"]),
+                         ("Amount", f"BDT {plan['price_bdt']}"),
+                         ("New expiry", expires)])
         # expiry reminders (3 days / 1 day before plan expiry)
         for u in db.q("SELECT * FROM users WHERE plan_expires_at IS NOT NULL"):
             exp = parse_dt(u["plan_expires_at"])
@@ -3322,6 +4026,19 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                             u["id"], f"Your {u['plan_name']} plan expires "
                             f"on {u['plan_expires_at']} UTC. Renew to "
                             "keep bots running.")
+                        email_notify(
+                            u["id"], "expiry_reminder",
+                            f"Your YutaHost {u['plan_name']} plan "
+                            f"expires in {threshold} day"
+                            + ("s" if threshold != 1 else ""),
+                            f"Hi {u['name']},\n\nYour "
+                            f"{u['plan_name']} plan expires on "
+                            f"{u['plan_expires_at']} UTC. Renew "
+                            "from the app to keep your servers "
+                            "running.",
+                            details=[("Plan", u["plan_name"]),
+                                     ("Expires",
+                                      u["plan_expires_at"])])
         # scheduled daily restarts (UTC)
         hhmm = t.strftime("%H:%M")
         today = t.strftime("%Y-%m-%d")
@@ -3379,6 +4096,20 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                         b["user_id"], f"Bot '{b['name']}' crashed "
                         f"(exit {code}), auto-restarted "
                         f"({count + 1}/{cfg.crash_max_restarts}).")
+                    email_notify(
+                        b["user_id"], "bot_crashed",
+                        f"Server '{b['name']}' crashed and was "
+                        "auto-restarted",
+                        f"Your server '{b['name']}' crashed "
+                        f"(exit code {code}) and was "
+                        f"auto-restarted ({count + 1}/"
+                        f"{cfg.crash_max_restarts}). Check the "
+                        "logs in the app if it keeps happening.",
+                        details=[("Server", b["name"]),
+                                 ("Exit code", code),
+                                 ("Auto-restarts",
+                                  f"{count + 1}/"
+                                  f"{cfg.crash_max_restarts}")])
                     continue
                 except DockerError:
                     pass
@@ -3392,6 +4123,16 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             telegram_notify(
                 b["user_id"], f"Bot '{b['name']}' crashed (exit {code}) "
                 "and auto-restart limit reached. Check logs in the app.")
+            email_notify(
+                b["user_id"], "bot_crashed",
+                f"Server '{b['name']}' crashed",
+                f"Your server '{b['name']}' crashed (exit code "
+                f"{code}) and the auto-restart limit was "
+                "reached, so it is now stopped. Check the logs "
+                "in the app, fix the error and start it again.",
+                details=[("Server", b["name"]),
+                         ("Exit code", code),
+                         ("Status", "crashed")])
         # expiry: auto-suspend at expires_at (reason 'expired',
         # renew allowed), auto-delete after grace_days without
         # renew. Admin-suspended bots are never auto-deleted.
@@ -3434,6 +4175,17 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 b["user_id"], f"Bot '{b['name']}' suspended: plan "
                 f"expired. Renew within {cfg.grace_days} days "
                 f"(before {delete_at} UTC) or it will be deleted.")
+            email_notify(
+                b["user_id"], "server_suspended",
+                f"Server '{b['name']}' suspended - plan expired",
+                f"Your server '{b['name']}' has been suspended "
+                f"because the plan expired. Renew within "
+                f"{cfg.grace_days} days (before {delete_at} "
+                "UTC) from the app to restore it, or it will "
+                "be deleted.",
+                details=[("Server", b["name"]),
+                         ("Expired", b["expires_at"]),
+                         ("Delete at", delete_at)])
         # usage sampling + prune older than 7 days
         last = getattr(run_maintenance, "_last_sample", None)
         if last is None or (t - last).total_seconds() \

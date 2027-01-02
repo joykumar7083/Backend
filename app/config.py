@@ -79,6 +79,17 @@ class Config:
     # Hostname site containers use to reach MariaDB.
     mysql_public_host: str = os.environ.get(
         "MYSQL_PUBLIC_HOST", "host.docker.internal")
+    # Email (SMTP, v1.9). Password ONLY in server .env; empty
+    # password = email disabled (no verification restriction,
+    # user_json reports email_configured=false honestly).
+    # Port 465 = implicit SSL; port 587 = STARTTLS.
+    smtp_host: str = os.environ.get("SMTP_HOST", "mail.bdcodeshop.com")
+    smtp_port: int = _int("SMTP_PORT", 465)
+    smtp_user: str = os.environ.get("SMTP_USER", "support@bdcodeshop.com")
+    smtp_password: str = os.environ.get("SMTP_PASSWORD", "")
+    smtp_from: str = os.environ.get("SMTP_FROM", "support@bdcodeshop.com")
+    smtp_use_ssl: bool = os.environ.get(
+        "SMTP_USE_SSL", "1").strip().lower() in ("1", "true", "yes")
 
 
 PLANS = {

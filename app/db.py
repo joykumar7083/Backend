@@ -70,6 +70,13 @@ CREATE TABLE IF NOT EXISTS sessions(
   created_at TEXT NOT NULL DEFAULT (datetime('now')),
   last_seen TEXT, revoked INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS email_codes(
+  user_id INTEGER PRIMARY KEY, code_hash TEXT, expires_at TEXT,
+  attempts INTEGER DEFAULT 0, last_sent_at TEXT);
+CREATE TABLE IF NOT EXISTS email_log(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, user_id INTEGER,
+  kind TEXT, to_addr TEXT, subject TEXT, status TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
 CREATE TABLE IF NOT EXISTS webhook_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, tx_id TEXT, raw TEXT,
   result TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
@@ -96,7 +103,15 @@ class DB:
                           ("telegram_chat_id", "TEXT"),
                           ("telegram_link_code", "TEXT"),
                           ("token_version", "INTEGER NOT NULL DEFAULT 0"),
-                          ("banned", "INTEGER NOT NULL DEFAULT 0")],
+                          ("banned", "INTEGER NOT NULL DEFAULT 0"),
+                          # Email verification + notification
+                          # toggle (v1.9). Existing users start
+                          # unverified; restriction only applies
+                          # when SMTP is configured.
+                          ("email_verified",
+                           "INTEGER NOT NULL DEFAULT 0"),
+                          ("email_notifications",
+                           "INTEGER NOT NULL DEFAULT 1")],
                 "orders": [("coupon_code", "TEXT"),
                            ("discount_bdt", "INTEGER NOT NULL DEFAULT 0"),
                            ("meta_json", "TEXT NOT NULL DEFAULT '{}'")],
@@ -135,7 +150,14 @@ class DB:
                           "INTEGER NOT NULL DEFAULT 5000"),
                          ("web_slug", "TEXT"),
                          ("web_port_applied", "INTEGER"),
-                         ("container_port_applied", "INTEGER")],
+                         ("container_port_applied", "INTEGER"),
+                         # Server category/egg (v1.9):
+                         # category bot|flask_api, egg
+                         # python_bot|flask|fastapi.
+                         ("category",
+                          "TEXT NOT NULL DEFAULT 'bot'"),
+                         ("egg",
+                          "TEXT NOT NULL DEFAULT 'python_bot'")],
             }
             for table, cols in adds.items():
                 have = {r[1] for r in self.conn.execute(

@@ -377,3 +377,96 @@ bot code:
    `curl http://127.0.0.1:<web_port>/` on the VPS, then open
    the `web_url` from outside. Disable it and confirm the
    URL stops answering and the port can be reallocated.
+
+## v1.9: email verification, categories/eggs, server purchase
+
+- **SMTP email** (`app/mailer.py`, stdlib `smtplib` only):
+  env `SMTP_HOST` (default `mail.bdcodeshop.com`), `SMTP_PORT`
+  (465), `SMTP_USER`/`SMTP_FROM` (default
+  `support@bdcodeshop.com`), `SMTP_PASSWORD` (default empty =
+  email disabled), `SMTP_USE_SSL` (1). Port 465 uses implicit
+  SSL (`SMTP_SSL`); port 587 uses STARTTLS. The password lives
+  **only in the server `.env`** - never in code/repo/app/chat,
+  never logged. Every email is `multipart/alternative`:
+  clean plain text + premium soft HTML matching the app
+  (off-white `#F5F6FB`, white rounded card, violet-blue
+  gradient `#6D5CFF -> #8B7BFF -> #4FC3FF`, soft shadow,
+  system typography, YutaHost branding, big letter-spaced
+  verification code block, details table for
+  payment/server/expiry, support footer). Inbox-safe: table
+  layout, inline CSS only, no external images/fonts/JS,
+  Gmail-app safe, all user values HTML-escaped.
+- **Verification**: register sends a 6-digit code (stored as
+  a salted SHA-256 hash in `email_codes`, 15-minute expiry,
+  max 5 attempts then invalidated, 60s resend cooldown).
+  `POST /api/auth/email/send-code|verify|change`,
+  `PUT /api/account/email-notifications`. `user_json` adds
+  `email_verified`, `email_notifications`, `email_configured`,
+  `email_required`. **Email rules**: when SMTP is configured
+  and the email is unverified, buying/creating is restricted
+  with 403 (`POST /api/servers/purchase`,
+  `POST /api/bots/create-empty`, `POST /api/bots` upload,
+  `POST /api/websites/create`, `POST /api/plan/buy-wallet`,
+  `POST /api/orders` for plan/server_create/upgrade).
+  Login, lists, existing-server start/stop/files and **renew**
+  are never blocked, and wallet top-up stays allowed so users
+  can prepare balance. When SMTP is **not** configured there
+  is no restriction (nobody could verify) and
+  `email_configured=false` says so honestly. Existing users
+  start unverified; they verify via the code flow or an
+  admin (`POST /api/admin/users/{id}/verify-email`).
+  Notification emails (payment success, server created,
+  renew success, expiry reminders 3d/1d, crash, expiry
+  suspend) respect the per-user toggle; verification codes
+  are never blocked by it. Every attempt is logged in
+  `email_log` (sent/failed/disabled/skipped).
+- **Categories/eggs**: `bot`/`python_bot` (main.py),
+  `flask_api`/`flask` (app.py, port 5000, `flask` requirement),
+  `flask_api`/`fastapi` (main.py, port 8000,
+  `fastapi`+`uvicorn`). Mismatched category/egg is a 400.
+  `bot_json` adds `category` and `egg`. Creation seeds a
+  runnable placeholder (listening on `0.0.0.0:$PORT` for web
+  eggs) + `requirements.txt`; flask_api allocates the web
+  port + slug before insert. `create-empty` accepts optional
+  category/egg (python_bot stays truly empty for upload).
+- **One-step purchase** `POST /api/servers/purchase`
+  `{plan_id, category, egg, name, coupon_code, pay_with}`:
+  `wallet` debits atomically (insufficient = 402, no server,
+  no debit), sets/extends the account plan, creates the
+  server expiring with the plan, records a paid
+  `server_create` order (invoice + referral commission
+  included); create failure after debit refunds and returns
+  502. `online` creates a pending SupportKori order and the
+  server is created **only** by the paid webhook
+  (`fulfill_order`); duplicate webhooks cannot create a
+  second server (atomic claim + `meta.created_bot_id`), an
+  admin-cancelled order creates nothing, and a create
+  failure at fulfill time (e.g. web ports full) refunds
+  amount+discount to the wallet with the honest error in
+  order meta. A 100% coupon fulfills immediately.
+
+### Deploy steps for v1.9 email
+
+1. In cPanel (bdcodeshop.com): create/confirm the mailbox
+   `support@bdcodeshop.com`, then check **Email
+   Deliverability**: SPF must include the mail server and
+   **DKIM must be enabled/valid** for the domain, otherwise
+   Gmail will spam-folder or reject the mail. Add a DMARC
+   record if missing. Send a test mail to a Gmail address
+   and confirm it lands in Inbox (not Spam) before launch.
+2. On the VPS, add the `SMTP_*` vars to the server `.env`
+   only (`chmod 600 .env`), with the real mailbox password
+   in `SMTP_PASSWORD`. Never commit it or send it in chat.
+3. Pull the backend, restart the service (DB columns/tables
+   migrate automatically on startup; no new dependencies),
+   check `curl http://127.0.0.1:8787/health`.
+4. Smoke test: register a test account, confirm the code
+   email arrives (premium HTML in the Gmail app), verify,
+   buy a flask server with wallet and online, and confirm
+   the payment + server-created emails arrive. Toggle
+   email notifications off and confirm they stop while
+   verification codes still arrive.
+5. Existing users become unverified when SMTP is first
+   enabled: they keep login/existing servers/renew, and
+   only buying/creating waits until they verify (or an
+   admin verifies them).
