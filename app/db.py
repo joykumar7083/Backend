@@ -80,6 +80,20 @@ CREATE TABLE IF NOT EXISTS email_log(
 CREATE TABLE IF NOT EXISTS webhook_events(
   id INTEGER PRIMARY KEY AUTOINCREMENT, tx_id TEXT, raw TEXT,
   result TEXT, created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS notifications(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  type TEXT NOT NULL, title TEXT NOT NULL,
+  body TEXT NOT NULL DEFAULT '',
+  data_json TEXT NOT NULL DEFAULT '{}', read_at TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now')));
+CREATE TABLE IF NOT EXISTS device_tokens(
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  token TEXT NOT NULL UNIQUE,
+  platform TEXT NOT NULL DEFAULT 'android',
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  updated_at TEXT NOT NULL DEFAULT (datetime('now')));
 """
 
 
@@ -177,6 +191,19 @@ class DB:
                 "CREATE UNIQUE INDEX IF NOT EXISTS "
                 "idx_bots_web_slug ON bots(web_slug) "
                 "WHERE web_slug IS NOT NULL")
+            # Notifications list/unread + per-user device tokens.
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS "
+                "idx_notifications_user_id "
+                "ON notifications(user_id, id DESC)")
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS "
+                "idx_notifications_user_unread "
+                "ON notifications(user_id, read_at)")
+            self.conn.execute(
+                "CREATE INDEX IF NOT EXISTS "
+                "idx_device_tokens_user "
+                "ON device_tokens(user_id)")
             self.conn.commit()
 
     def q(self, sql, args=()):

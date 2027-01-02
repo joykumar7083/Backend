@@ -90,6 +90,14 @@ class Config:
     smtp_from: str = os.environ.get("SMTP_FROM", "support@bdcodeshop.com")
     smtp_use_ssl: bool = os.environ.get(
         "SMTP_USE_SSL", "1").strip().lower() in ("1", "true", "yes")
+    # FCM push (notifications). Path to the Firebase
+    # service-account JSON on the server ONLY (chmod 600,
+    # never in repo/app/chat). Empty/missing/invalid = push
+    # disabled; in-app notifications + email still work and
+    # device registration honestly reports
+    # push_configured=false.
+    fcm_service_account_file: str = os.environ.get(
+        "FCM_SERVICE_ACCOUNT_FILE", "")
 
 
 PLANS = {

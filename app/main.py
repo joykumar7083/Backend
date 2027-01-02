@@ -23,6 +23,7 @@ from .docker_mgr import DockerError, make_docker
 from .realtime import EventBus
 from . import supportkori, webhosting
 from .mailer import SmtpMailer, build_email_html
+from .push import FcmPush
 
 
 # ---- server categories / eggs (v1.9) ----
@@ -134,6 +135,15 @@ class EmailNotificationsIn(BaseModel):
     enabled: bool
 
 
+class DeviceRegisterIn(BaseModel):
+    token: str
+    platform: str = "android"
+
+
+class DeviceUnregisterIn(BaseModel):
+    token: str
+
+
 class WebPortIn(BaseModel):
     # Typed loosely on purpose: the endpoint validates manually
     # so a bad container_port is a clear 400 (contract), not a
@@ -156,15 +166,20 @@ class OrderIn(BaseModel):
 
 def create_app(cfg=None, docker=None, sk_transport=None,
                tg_transport=None, gh_transport=None, db_admin=None,
-               mailer=None):
+               mailer=None, push_sender=None, fcm_transport=None):
     cfg = cfg or Config()
     db = DB(cfg.db_path)
     docker = docker or make_docker(cfg)
     db_admin = db_admin or webhosting.MysqlDbAdmin(cfg)
     mailer = mailer or SmtpMailer(cfg)
+    # FCM push: tests inject push_sender (configured + send,
+    # like the mailer fake) or fcm_transport (httpx transport
+    # for the real FcmPush). Unconfigured = in-app only.
+    push = push_sender or FcmPush(cfg, transport=fcm_transport)
     app = FastAPI(title="Bot Hosting Backend")
     app.state.cfg, app.state.db, app.state.docker = cfg, db, docker
     app.state.mailer = mailer
+    app.state.push = push
     bus = EventBus()  # in-process; single uvicorn worker only
     app.state.bus = bus
     login_attempts = {}  # key -> [timestamps]
@@ -682,6 +697,143 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         except Exception:
             return False
 
+    # ---- in-app notifications + FCM push ----
+    def notification_json(row):
+        try:
+            data = json.loads(row["data_json"] or "{}")
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        return {"id": row["id"], "type": row["type"],
+                "title": row["title"], "body": row["body"],
+                "data": data, "read": bool(row["read_at"]),
+                "created_at": row["created_at"]}
+
+    def unread_count(user_id):
+        row = db.one("SELECT COUNT(*) c FROM notifications "
+                     "WHERE user_id=? AND read_at IS NULL",
+                     (user_id,))
+        return int(row["c"]) if row else 0
+
+    def notify(user_id, type, title, body, data=None,
+               email_kind=None, email_details=None,
+               email_subject=None, email_body=None):
+        """One notification, every channel: DB row (in-app
+        list), WebSocket "notification" event, optional email
+        via email_notify (its toggle/disabled rules apply),
+        and FCM push to the user's device tokens. Every
+        sub-step is wrapped: a failure in one channel never
+        breaks the caller or the other channels. Returns the
+        notification dict, or None if the row could not be
+        written. data target shape: {screen: bot|wallet|
+        ticket|home|plans, bot_id?, ticket_id?}."""
+        data = dict(data or {})
+        notif = None
+        try:
+            cur = db.x(
+                "INSERT INTO notifications(user_id,type,title,"
+                "body,data_json) VALUES(?,?,?,?,?)",
+                (user_id, type, str(title)[:200],
+                 str(body or "")[:1000], json.dumps(data)))
+            row = db.one("SELECT * FROM notifications WHERE id=?",
+                         (cur.lastrowid,))
+            notif = notification_json(row) if row else None
+        except Exception:
+            notif = None
+        if notif is not None:
+            try:
+                bus.publish(user_id, "notification",
+                            {**notif,
+                             "unread_count": unread_count(user_id)})
+            except Exception:
+                pass
+        if email_kind:
+            try:
+                email_notify(user_id, email_kind,
+                             email_subject or title,
+                             email_body if email_body is not None
+                             else body,
+                             details=email_details)
+            except Exception:
+                pass
+        if notif is not None:
+            try:
+                if getattr(push, "configured", False):
+                    # Push data values are all strings.
+                    payload = {
+                        "type": str(type),
+                        "notification_id": str(notif["id"]),
+                        "screen": str(data.get("screen")
+                                      or "home")}
+                    if data.get("bot_id") is not None:
+                        payload["bot_id"] = str(data["bot_id"])
+                    if data.get("ticket_id") is not None:
+                        payload["ticket_id"] = str(
+                            data["ticket_id"])
+                    tokens = db.q(
+                        "SELECT token FROM device_tokens "
+                        "WHERE user_id=?", (user_id,))
+                    for t in tokens:
+                        try:
+                            result = push.send(
+                                t["token"], title, body, payload)
+                        except Exception:
+                            continue
+                        if result in ("unregistered", "invalid"):
+                            try:
+                                db.x("DELETE FROM device_tokens "
+                                     "WHERE token=?",
+                                     (t["token"],))
+                            except Exception:
+                                pass
+            except Exception:
+                pass
+        return notif
+
+    app.state.notify = notify
+
+    def _recent_notification(user_id, type, needle, minutes):
+        """Dedupe guard: a same-type notification whose
+        data_json contains needle (e.g. an order/bot id)
+        created within the window. needle values are our own
+        hex ids, never user text."""
+        try:
+            since = iso(now() - timedelta(minutes=minutes))
+            return db.one(
+                "SELECT id FROM notifications WHERE user_id=? "
+                "AND type=? AND (data_json LIKE ? OR body LIKE ?) "
+                "AND created_at>=? LIMIT 1",
+                (user_id, type, f"%{needle}%", f"%{needle}%",
+                 since)) is not None
+        except Exception:
+            return False
+
+    def notify_payment_failed(user_id, order_id, amount, status):
+        """Payment-failed notification, deduped per order:
+        create-failure / expiry / admin-cancel transitions
+        for the same order can only ever notify once."""
+        if _recent_notification(user_id, "payment_failed",
+                                order_id, 60 * 24 * 30):
+            return None
+        titles = {"failed": "Payment failed",
+                  "expired": "Payment expired",
+                  "cancelled": "Payment cancelled"}
+        bodies = {
+            "failed": "Your payment could not be created. "
+                      "Please try again from the app.",
+            "expired": "Your payment link expired before "
+                       "payment was completed. Please try "
+                       "again from the app.",
+            "cancelled": "Your pending payment was cancelled. "
+                         "No money was taken."}
+        return notify(
+            user_id, "payment_failed",
+            titles.get(status, "Payment failed"),
+            f"BDT {amount} (order {order_id}) - "
+            + bodies.get(status, bodies["failed"]),
+            data={"screen": "wallet"})
+
     def _code_hash(user_id, code):
         return hashlib.sha256(
             f"{user_id}:{code}".encode()).hexdigest()
@@ -979,16 +1131,21 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                    ("Expires", expires or "-")]
         if fields["web_url"]:
             details.append(("API URL", fields["web_url"]))
-        email_notify(
-            u["id"], "server_created",
-            f"Your YutaHost server '{name}' is ready",
-            f"Hi {u['name']},\n\n"
-            f"Your server '{name}' ({category} / {egg}) on the "
-            f"{plan['name']} plan has been created and expires "
-            f"on {expires} UTC.\n\n"
-            "Open the app to upload your code, edit files and "
-            "start your server.",
-            details=details)
+        notify(
+            u["id"], "server_created", "Server created",
+            f"Your server '{name}' is ready on the "
+            f"{plan['name']} plan.",
+            data={"screen": "bot", "bot_id": bot_id},
+            email_kind="server_created",
+            email_subject=f"Your YutaHost server '{name}' is ready",
+            email_body=(
+                f"Hi {u['name']},\n\n"
+                f"Your server '{name}' ({category} / {egg}) on the "
+                f"{plan['name']} plan has been created and expires "
+                f"on {expires} UTC.\n\n"
+                "Open the app to upload your code, edit files and "
+                "start your server."),
+            email_details=details)
         return b
 
     def apply_plan_for_server(user, plan):
@@ -1035,6 +1192,11 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                          "referral_commission", o["id"])
             bus.publish(buyer["referred_by"], "balance_changed",
                         {"balance": bal, "reason": "referral_commission"})
+            notify(buyer["referred_by"], "wallet_credit",
+                   "Referral commission",
+                   f"BDT {amount} referral commission added to "
+                   f"your wallet. Balance: BDT {bal}.",
+                   data={"screen": "wallet"})
 
     def fulfill_order(o):
         """Apply a PAID order exactly once (caller claimed it)."""
@@ -1083,20 +1245,28 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                                "refund_server_create", o["id"])
                     meta["create_error"] = str(
                         getattr(e, "detail", e))
-                    email_notify(
+                    notify(
                         o["user_id"], "server_create_failed",
-                        "YutaHost server could not be created - "
-                        "refunded to wallet",
-                        f"Hi {user['name']},\n\n"
-                        "Your payment was confirmed but your "
-                        "server could not be created right now "
-                        f"({meta['create_error']}). BDT {refund} "
-                        "has been refunded to your wallet "
-                        "balance. You can buy the server again "
-                        "with wallet balance from the app.",
-                        details=[("Order", o["id"]),
-                                 ("Refunded to wallet",
-                                  f"BDT {refund}")])
+                        "Server could not be created",
+                        f"BDT {refund} has been refunded to "
+                        "your wallet. You can buy the server "
+                        "again with wallet balance.",
+                        data={"screen": "wallet"},
+                        email_kind="server_create_failed",
+                        email_subject=(
+                            "YutaHost server could not be "
+                            "created - refunded to wallet"),
+                        email_body=(
+                            f"Hi {user['name']},\n\n"
+                            "Your payment was confirmed but your "
+                            "server could not be created right now "
+                            f"({meta['create_error']}). BDT {refund} "
+                            "has been refunded to your wallet "
+                            "balance. You can buy the server again "
+                            "with wallet balance from the app."),
+                        email_details=[("Order", o["id"]),
+                                       ("Refunded to wallet",
+                                        f"BDT {refund}")])
                 db.x("UPDATE orders SET meta_json=? WHERE id=?",
                      (json.dumps(meta), o["id"]))
         elif o["purpose"] == "wallet_topup":
@@ -1165,26 +1335,47 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             # order's email doubles as the renew-success email
             # (wallet renew reaches here via wallet_paid_order).
             is_renew = o["purpose"] == "renew"
-            email_notify(
+            if is_renew:
+                n_title = "Plan renewed"
+                n_body = (f"Your {fresh['plan_name']} plan has "
+                          f"been renewed. New expiry: "
+                          f"{fresh['plan_expires_at']} UTC.")
+                n_data = {"screen": "plans"}
+            else:
+                n_title = "Payment confirmed"
+                n_body = (f"BDT {o['amount_bdt']} payment "
+                          f"confirmed ({o['purpose']}).")
+                n_data = {"screen": "wallet"
+                          if o["purpose"] == "wallet_topup"
+                          else "plans"}
+            bot_ref = meta.get("created_bot_id") or meta.get("bot_id")
+            if bot_ref:
+                n_data = {"screen": "bot", "bot_id": bot_ref}
+            notify(
                 o["user_id"],
                 "renew_success" if is_renew else "payment_success",
-                ("YutaHost plan renewed" if is_renew
-                 else "YutaHost payment confirmed"),
-                f"Hi {fresh['name']},\n\n"
-                + (f"Your {fresh['plan_name']} plan has been "
-                   f"renewed. New expiry: "
-                   f"{fresh['plan_expires_at']} UTC.\n\n"
-                   if is_renew else
-                   "Your payment has been confirmed.\n\n")
-                + "Thank you for using YutaHost.",
-                details=[("Amount", f"BDT {o['amount_bdt']}"),
-                         ("Purpose", o["purpose"]),
-                         ("Order", o["id"]),
-                         ("Plan", fresh["plan_name"]),
-                         ("Plan expires",
-                          fresh["plan_expires_at"] or "-"),
-                         ("Wallet balance",
-                          f"BDT {fresh['balance_bdt']}")])
+                n_title, n_body, data=n_data,
+                email_kind=("renew_success" if is_renew
+                            else "payment_success"),
+                email_subject=("YutaHost plan renewed" if is_renew
+                               else "YutaHost payment confirmed"),
+                email_body=(
+                    f"Hi {fresh['name']},\n\n"
+                    + (f"Your {fresh['plan_name']} plan has been "
+                       f"renewed. New expiry: "
+                       f"{fresh['plan_expires_at']} UTC.\n\n"
+                       if is_renew else
+                       "Your payment has been confirmed.\n\n")
+                    + "Thank you for using YutaHost."),
+                email_details=[
+                    ("Amount", f"BDT {o['amount_bdt']}"),
+                    ("Purpose", o["purpose"]),
+                    ("Order", o["id"]),
+                    ("Plan", fresh["plan_name"]),
+                    ("Plan expires",
+                     fresh["plan_expires_at"] or "-"),
+                    ("Wallet balance",
+                     f"BDT {fresh['balance_bdt']}")])
 
     def upgrade_charge(u, target):
         """Prorated upgrade charge in whole BDT (ceil)."""
@@ -1315,6 +1506,10 @@ def create_app(cfg=None, docker=None, sk_transport=None,
              (u["id"],))
         db.x("DELETE FROM email_codes WHERE user_id=?", (u["id"],))
         fresh = db.one("SELECT * FROM users WHERE id=?", (u["id"],))
+        notify(u["id"], "email_verified", "Email verified",
+               "Your email address has been verified. You can "
+               "now buy and create servers.",
+               data={"screen": "home"})
         return {"ok": True, "user": user_json(fresh)}
 
     @app.post("/api/auth/email/change")
@@ -1345,6 +1540,87 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         return {"ok": True, "enabled": body.enabled,
                 "email_notifications": body.enabled,
                 "user": user_json(fresh)}
+
+    # ---- notifications + device tokens (push) ----
+    @app.get("/api/notifications")
+    def list_notifications(limit: int = 50, offset: int = 0,
+                           u=Depends(current_user)):
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, int(offset))
+        rows = db.q("SELECT * FROM notifications WHERE user_id=? "
+                    "ORDER BY id DESC LIMIT ? OFFSET ?",
+                    (u["id"], limit, offset))
+        return {"notifications": [notification_json(r)
+                                  for r in rows],
+                "unread_count": unread_count(u["id"])}
+
+    @app.get("/api/notifications/unread-count")
+    def notifications_unread_count(u=Depends(current_user)):
+        return {"unread_count": unread_count(u["id"])}
+
+    @app.post("/api/notifications/read-all")
+    def notifications_read_all(u=Depends(current_user)):
+        db.x("UPDATE notifications SET read_at=? WHERE user_id=? "
+             "AND read_at IS NULL", (iso(now()), u["id"]))
+        return {"ok": True, "unread_count": 0}
+
+    @app.post("/api/notifications/{notification_id}/read")
+    def notification_read(notification_id: int,
+                          u=Depends(current_user)):
+        row = db.one("SELECT id FROM notifications WHERE id=? "
+                     "AND user_id=?", (notification_id, u["id"]))
+        if not row:
+            raise HTTPException(404, "Notification not found")
+        db.x("UPDATE notifications SET read_at=COALESCE(read_at,?) "
+             "WHERE id=? AND user_id=?",
+             (iso(now()), notification_id, u["id"]))
+        return {"ok": True, "unread_count": unread_count(u["id"])}
+
+    @app.delete("/api/notifications/{notification_id}")
+    def notification_delete(notification_id: int,
+                            u=Depends(current_user)):
+        cur = db.x("DELETE FROM notifications WHERE id=? "
+                   "AND user_id=?", (notification_id, u["id"]))
+        if cur.rowcount != 1:
+            raise HTTPException(404, "Notification not found")
+        return {"ok": True, "unread_count": unread_count(u["id"])}
+
+    @app.delete("/api/notifications")
+    def notifications_clear(u=Depends(current_user)):
+        db.x("DELETE FROM notifications WHERE user_id=?",
+             (u["id"],))
+        return {"ok": True, "unread_count": 0}
+
+    @app.post("/api/devices/register")
+    def device_register(body: DeviceRegisterIn,
+                        u=Depends(current_user)):
+        token = (body.token or "").strip()
+        if not token or len(token) > 4096:
+            raise HTTPException(400, "Valid device token needed")
+        platform = (body.platform or "android").strip().lower()[:32] \
+            or "android"
+        # Token is UNIQUE: re-registering (same device, new
+        # account logged in) moves it to the new user, so the
+        # old account stops receiving pushes on this device.
+        db.x("INSERT INTO device_tokens(user_id,token,platform,"
+             "updated_at) VALUES(?,?,?,?) "
+             "ON CONFLICT(token) DO UPDATE SET "
+             "user_id=excluded.user_id, "
+             "platform=excluded.platform, "
+             "updated_at=excluded.updated_at",
+             (u["id"], token, platform, iso(now())))
+        return {"ok": True,
+                "push_configured": bool(
+                    getattr(push, "configured", False))}
+
+    @app.post("/api/devices/unregister")
+    def device_unregister(body: DeviceUnregisterIn,
+                          u=Depends(current_user)):
+        # Owner-only and idempotent: another user's token is
+        # never removed, an unknown token is still ok.
+        db.x("DELETE FROM device_tokens WHERE token=? "
+             "AND user_id=?", ((body.token or "").strip(), u["id"]))
+        return {"ok": True}
 
     @app.get("/health")
     def health():
@@ -1414,6 +1690,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             bus.publish(u["id"], "order_failed",
                         {"order_id": order_id, "status": "failed",
                          "amount": amount})
+            notify_payment_failed(u["id"], order_id, amount,
+                                  "failed")
             raise HTTPException(502, f"Payment could not be created: {e}")
         db.x("UPDATE orders SET payment_url=? WHERE id=?", (url, order_id))
         return {"order_id": order_id, "payment_url": url,
@@ -1438,6 +1716,9 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                                 {"order_id": order_id,
                                  "status": "expired",
                                  "amount": o["amount_bdt"]})
+                    notify_payment_failed(
+                        u["id"], order_id, o["amount_bdt"],
+                        "expired")
         return {"order_id": order_id, "status": status,
                 "amount": o["amount_bdt"]}
 
@@ -1592,12 +1873,18 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         bus.publish(u["id"], "bot_status",
                     {"bot_id": bot_id, "status": "stopped",
                      "action": "created"})
-        email_notify(u["id"], "server_created",
-                     f"Your YutaHost server '{b['name']}' is ready",
-                     f"Hi {u['name']},\n\nYour server "
-                     f"'{b['name']}' ({category} / {egg}) has "
-                     f"been created and expires on {expires} UTC.",
-                     details=[("Server", b["name"]),
+        notify(u["id"], "server_created", "Server created",
+               f"Your server '{b['name']}' is ready on the "
+               f"{plan['name']} plan.",
+               data={"screen": "bot", "bot_id": bot_id},
+               email_kind="server_created",
+               email_subject=(f"Your YutaHost server "
+                              f"'{b['name']}' is ready"),
+               email_body=(f"Hi {u['name']},\n\nYour server "
+                           f"'{b['name']}' ({category} / {egg}) has "
+                           f"been created and expires on "
+                           f"{expires} UTC."),
+               email_details=[("Server", b["name"]),
                               ("Plan", plan["name"]),
                               ("Category", category), ("Egg", egg),
                               ("Expires", expires or "-")])
@@ -1725,6 +2012,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             bus.publish(u["id"], "order_failed",
                         {"order_id": order_id, "status": "failed",
                          "amount": amount})
+            notify_payment_failed(u["id"], order_id, amount,
+                                  "failed")
             raise HTTPException(
                 502, f"Payment could not be created: {e}")
         db.x("UPDATE orders SET payment_url=? WHERE id=?",
@@ -1821,6 +2110,10 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         bus.publish(u["id"], "bot_status",
                     {"bot_id": site_id, "status": "stopped",
                      "action": "created"})
+        notify(u["id"], "server_created", "Website created",
+               f"Your website '{name}' is ready. Upload your "
+               "PHP/Laravel zip in Files to publish it.",
+               data={"screen": "bot", "bot_id": site_id})
         return {"website": bot_json(b), "proxy_message": proxy_msg}
 
     @app.post("/api/websites/{site_id}/start")
@@ -2068,6 +2361,18 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 bus.publish(u["id"], "bot_crashed",
                             {"bot_id": bot_id, "status": "crashed",
                              "reason": "startup_missing"})
+                # Repeated Start taps must not spam: one
+                # crash notification per bot per 15 minutes.
+                if not _recent_notification(
+                        u["id"], "server_crashed", bot_id, 15):
+                    notify(u["id"], "server_crashed",
+                           "Server crashed",
+                           f"Server '{b['name']}' could not "
+                           "start: its startup file is "
+                           "missing. Upload it in Files or "
+                           "change the startup file.",
+                           data={"screen": "bot",
+                                 "bot_id": bot_id})
                 if is_website(b):
                     raise HTTPException(
                         400, "No index.php found. Upload your "
@@ -3596,11 +3901,19 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     @app.post("/api/admin/users/{user_id}/verify-email",
               dependencies=[Depends(admin)])
     def admin_verify_email(user_id: int):
-        cur = db.x("UPDATE users SET email_verified=1 WHERE id=?",
-                   (user_id,))
-        if cur.rowcount != 1:
+        user = db.one("SELECT * FROM users WHERE id=?", (user_id,))
+        if not user:
             raise HTTPException(404, "User not found")
+        was_verified = bool(user["email_verified"]) \
+            if "email_verified" in user.keys() else False
+        db.x("UPDATE users SET email_verified=1 WHERE id=?",
+             (user_id,))
         db.x("DELETE FROM email_codes WHERE user_id=?", (user_id,))
+        if not was_verified:
+            notify(user_id, "email_verified", "Email verified",
+                   "Your email address has been verified. You "
+                   "can now buy and create servers.",
+                   data={"screen": "home"})
         return {"ok": True, "user_id": user_id,
                 "email_verified": True}
 
@@ -3639,6 +3952,12 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                      body.note.strip()[:100] or None)
         bus.publish(user["id"], "balance_changed",
                     {"balance": bal, "reason": "admin_adjustment"})
+        if body.amount_bdt > 0:
+            notify(user["id"], "wallet_credit",
+                   "Balance added",
+                   f"BDT {body.amount_bdt} added to your "
+                   f"wallet. Balance: BDT {bal}.",
+                   data={"screen": "wallet"})
         return {"ok": True, "email": user["email"], "balance_bdt": bal}
 
     @app.get("/api/admin/stats", dependencies=[Depends(admin)])
@@ -3765,6 +4084,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         bus.publish(o["user_id"], "order_failed",
                     {"order_id": order_id, "status": "cancelled",
                      "amount": o["amount_bdt"]})
+        notify_payment_failed(o["user_id"], order_id,
+                              o["amount_bdt"], "cancelled")
         return {"ok": True, "order_id": order_id, "status": "cancelled"}
 
     @app.post("/api/admin/bots/{bot_id}/suspend",
@@ -3777,11 +4098,20 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             docker.stop(b["container_name"])
         except DockerError:
             pass
+        already = b["status"] == "suspended" \
+            and suspend_reason(b) == "admin"
         db.x("UPDATE bots SET status='suspended', "
              "suspend_reason='admin' WHERE id=?", (bot_id,))
         bus.publish(b["user_id"], "bot_status",
                     {"bot_id": bot_id, "status": "suspended",
                      "action": "suspend"})
+        if not already:
+            notify(b["user_id"], "server_suspended",
+                   "Server suspended",
+                   f"Server '{b['name']}' has been suspended "
+                   "by admin. Contact support if you think "
+                   "this is a mistake.",
+                   data={"screen": "bot", "bot_id": bot_id})
         return {"ok": True}
 
     @app.post("/api/admin/bots/{bot_id}/unsuspend",
@@ -3842,9 +4172,20 @@ def create_app(cfg=None, docker=None, sk_transport=None,
     @app.post("/api/admin/announcement", dependencies=[Depends(admin)])
     def admin_set_announcement(body: AnnouncementIn):
         db.x("UPDATE announcements SET active=0")
+        title = body.title.strip()[:120]
+        text = body.body.strip()[:1000]
         cur = db.x("INSERT INTO announcements(title,body) VALUES(?,?)",
-                   (body.title.strip()[:120], body.body.strip()[:1000]))
-        return {"ok": True, "id": cur.lastrowid}
+                   (title, text))
+        # Fan out to every user as an in-app/push
+        # notification (no email: announcements are not
+        # account mail). notify() never raises per user.
+        notified = 0
+        for row in db.q("SELECT id FROM users"):
+            if notify(row["id"], "announcement", title, text,
+                      data={"screen": "home"}) is not None:
+                notified += 1
+        return {"ok": True, "id": cur.lastrowid,
+                "notified": notified}
 
     @app.delete("/api/admin/announcement", dependencies=[Depends(admin)])
     def admin_clear_announcement():
@@ -3871,6 +4212,13 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                     {"ticket_id": ticket_id, "status": "answered"})
         telegram_notify(t["user_id"],
                         f"Support replied to ticket #{ticket_id}.")
+        preview = body.body.strip()[:200]
+        notify(t["user_id"], "ticket_reply",
+               "Support replied",
+               f"Support replied to ticket #{ticket_id}"
+               + (f": {preview}" if preview else "."),
+               data={"screen": "ticket",
+                     "ticket_id": ticket_id})
         return {"ok": True}
 
     @app.post("/api/admin/tickets/{ticket_id}/close",
@@ -3971,6 +4319,13 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 telegram_notify(
                     u["id"], "Auto-renew failed: not enough wallet "
                     f"balance for {plan['name']} (BDT {plan['price_bdt']}).")
+                notify(u["id"], "auto_renew_failed",
+                       "Auto-renew failed",
+                       f"Not enough wallet balance to "
+                       f"auto-renew {plan['name']} "
+                       f"(BDT {plan['price_bdt']}). Add "
+                       "balance and renew from the app.",
+                       data={"screen": "wallet"})
                 # push expiry check out: mark reminded via plan_expires
                 db.x("UPDATE users SET auto_renew=0 WHERE id=?", (u["id"],))
                 continue
@@ -3997,14 +4352,21 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             telegram_notify(u["id"],
                             f"Auto-renewed {plan['name']} plan. "
                             f"New expiry {expires} UTC.")
-            email_notify(
-                u["id"], "renew_success", "YutaHost plan renewed",
-                f"Hi {u['name']},\n\nYour {plan['name']} plan "
-                f"has been auto-renewed from your wallet "
-                f"balance. New expiry: {expires} UTC.",
-                details=[("Plan", plan["name"]),
-                         ("Amount", f"BDT {plan['price_bdt']}"),
-                         ("New expiry", expires)])
+            notify(
+                u["id"], "renew_success", "Plan renewed",
+                f"Your {plan['name']} plan has been "
+                f"auto-renewed. New expiry: {expires} UTC.",
+                data={"screen": "plans"},
+                email_kind="renew_success",
+                email_subject="YutaHost plan renewed",
+                email_body=(
+                    f"Hi {u['name']},\n\nYour {plan['name']} plan "
+                    f"has been auto-renewed from your wallet "
+                    f"balance. New expiry: {expires} UTC."),
+                email_details=[("Plan", plan["name"]),
+                               ("Amount",
+                                f"BDT {plan['price_bdt']}"),
+                               ("New expiry", expires)])
         # expiry reminders (3 days / 1 day before plan expiry)
         for u in db.q("SELECT * FROM users WHERE plan_expires_at IS NOT NULL"):
             exp = parse_dt(u["plan_expires_at"])
@@ -4026,19 +4388,33 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                             u["id"], f"Your {u['plan_name']} plan expires "
                             f"on {u['plan_expires_at']} UTC. Renew to "
                             "keep bots running.")
-                        email_notify(
+                        notify(
                             u["id"], "expiry_reminder",
-                            f"Your YutaHost {u['plan_name']} plan "
-                            f"expires in {threshold} day"
+                            f"Plan expires in {threshold} day"
                             + ("s" if threshold != 1 else ""),
-                            f"Hi {u['name']},\n\nYour "
-                            f"{u['plan_name']} plan expires on "
-                            f"{u['plan_expires_at']} UTC. Renew "
-                            "from the app to keep your servers "
+                            f"Your {u['plan_name']} plan "
+                            f"expires on "
+                            f"{u['plan_expires_at']} UTC. "
+                            "Renew to keep your servers "
                             "running.",
-                            details=[("Plan", u["plan_name"]),
-                                     ("Expires",
-                                      u["plan_expires_at"])])
+                            data={"screen": "plans"},
+                            email_kind="expiry_reminder",
+                            email_subject=(
+                                f"Your YutaHost "
+                                f"{u['plan_name']} plan "
+                                f"expires in {threshold} day"
+                                + ("s" if threshold != 1
+                                   else "")),
+                            email_body=(
+                                f"Hi {u['name']},\n\nYour "
+                                f"{u['plan_name']} plan expires on "
+                                f"{u['plan_expires_at']} UTC. Renew "
+                                "from the app to keep your servers "
+                                "running."),
+                            email_details=[
+                                ("Plan", u["plan_name"]),
+                                ("Expires",
+                                 u["plan_expires_at"])])
         # scheduled daily restarts (UTC)
         hhmm = t.strftime("%H:%M")
         today = t.strftime("%Y-%m-%d")
@@ -4096,20 +4472,32 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                         b["user_id"], f"Bot '{b['name']}' crashed "
                         f"(exit {code}), auto-restarted "
                         f"({count + 1}/{cfg.crash_max_restarts}).")
-                    email_notify(
-                        b["user_id"], "bot_crashed",
-                        f"Server '{b['name']}' crashed and was "
-                        "auto-restarted",
-                        f"Your server '{b['name']}' crashed "
+                    notify(
+                        b["user_id"], "server_crashed",
+                        "Server crashed",
+                        f"Server '{b['name']}' crashed "
                         f"(exit code {code}) and was "
                         f"auto-restarted ({count + 1}/"
-                        f"{cfg.crash_max_restarts}). Check the "
-                        "logs in the app if it keeps happening.",
-                        details=[("Server", b["name"]),
-                                 ("Exit code", code),
-                                 ("Auto-restarts",
-                                  f"{count + 1}/"
-                                  f"{cfg.crash_max_restarts}")])
+                        f"{cfg.crash_max_restarts}).",
+                        data={"screen": "bot",
+                              "bot_id": b["id"]},
+                        email_kind="bot_crashed",
+                        email_subject=(
+                            f"Server '{b['name']}' crashed and "
+                            "was auto-restarted"),
+                        email_body=(
+                            f"Your server '{b['name']}' crashed "
+                            f"(exit code {code}) and was "
+                            f"auto-restarted ({count + 1}/"
+                            f"{cfg.crash_max_restarts}). Check "
+                            "the logs in the app if it keeps "
+                            "happening."),
+                        email_details=[
+                            ("Server", b["name"]),
+                            ("Exit code", code),
+                            ("Auto-restarts",
+                             f"{count + 1}/"
+                             f"{cfg.crash_max_restarts}")])
                     continue
                 except DockerError:
                     pass
@@ -4123,16 +4511,25 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             telegram_notify(
                 b["user_id"], f"Bot '{b['name']}' crashed (exit {code}) "
                 "and auto-restart limit reached. Check logs in the app.")
-            email_notify(
-                b["user_id"], "bot_crashed",
-                f"Server '{b['name']}' crashed",
-                f"Your server '{b['name']}' crashed (exit code "
+            notify(
+                b["user_id"], "server_crashed",
+                "Server crashed",
+                f"Server '{b['name']}' crashed (exit code "
                 f"{code}) and the auto-restart limit was "
-                "reached, so it is now stopped. Check the logs "
-                "in the app, fix the error and start it again.",
-                details=[("Server", b["name"]),
-                         ("Exit code", code),
-                         ("Status", "crashed")])
+                "reached, so it is now stopped. Check the "
+                "logs in the app.",
+                data={"screen": "bot", "bot_id": b["id"]},
+                email_kind="bot_crashed",
+                email_subject=f"Server '{b['name']}' crashed",
+                email_body=(
+                    f"Your server '{b['name']}' crashed "
+                    f"(exit code {code}) and the auto-restart "
+                    "limit was reached, so it is now stopped. "
+                    "Check the logs in the app, fix the error "
+                    "and start it again."),
+                email_details=[("Server", b["name"]),
+                               ("Exit code", code),
+                               ("Status", "crashed")])
         # expiry: auto-suspend at expires_at (reason 'expired',
         # renew allowed), auto-delete after grace_days without
         # renew. Admin-suspended bots are never auto-deleted.
@@ -4154,6 +4551,13 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                     b["user_id"], f"Bot '{b['name']}' was deleted: "
                     f"plan expired and not renewed within "
                     f"{cfg.grace_days} days.")
+                notify(b["user_id"], "server_expired",
+                       "Server deleted - plan expired",
+                       f"Server '{b['name']}' was deleted: "
+                       "the plan expired and was not "
+                       f"renewed within {cfg.grace_days} "
+                       "days.",
+                       data={"screen": "home"})
                 continue
             if b["status"] == "suspended":
                 continue  # already expired-suspended, in grace
@@ -4175,17 +4579,27 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 b["user_id"], f"Bot '{b['name']}' suspended: plan "
                 f"expired. Renew within {cfg.grace_days} days "
                 f"(before {delete_at} UTC) or it will be deleted.")
-            email_notify(
-                b["user_id"], "server_suspended",
-                f"Server '{b['name']}' suspended - plan expired",
-                f"Your server '{b['name']}' has been suspended "
+            notify(
+                b["user_id"], "server_expired",
+                "Server suspended - plan expired",
+                f"Server '{b['name']}' has been suspended "
                 f"because the plan expired. Renew within "
                 f"{cfg.grace_days} days (before {delete_at} "
-                "UTC) from the app to restore it, or it will "
-                "be deleted.",
-                details=[("Server", b["name"]),
-                         ("Expired", b["expires_at"]),
-                         ("Delete at", delete_at)])
+                "UTC) to restore it.",
+                data={"screen": "bot", "bot_id": b["id"]},
+                email_kind="server_suspended",
+                email_subject=(
+                    f"Server '{b['name']}' suspended - "
+                    "plan expired"),
+                email_body=(
+                    f"Your server '{b['name']}' has been "
+                    "suspended because the plan expired. "
+                    f"Renew within {cfg.grace_days} days "
+                    f"(before {delete_at} UTC) from the app "
+                    "to restore it, or it will be deleted."),
+                email_details=[("Server", b["name"]),
+                               ("Expired", b["expires_at"]),
+                               ("Delete at", delete_at)])
         # usage sampling + prune older than 7 days
         last = getattr(run_maintenance, "_last_sample", None)
         if last is None or (t - last).total_seconds() \
@@ -4223,11 +4637,27 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                     db.x("UPDATE bots SET status='suspended', "
                          "suspend_reason='expired' WHERE id=?",
                          (b["id"],))
+                    notify(b["user_id"], "server_expired",
+                           "Server suspended - plan expired",
+                           f"Server '{b['name']}' has been "
+                           "suspended because the plan "
+                           f"expired. Renew within "
+                           f"{cfg.grace_days} days to "
+                           "restore it.",
+                           data={"screen": "bot",
+                                 "bot_id": b["id"]})
                     continue
                 if not startup_exists(b):
                     db.x("UPDATE bots SET status='crashed', "
                          "crash_stopped=1, last_crash_at=? WHERE id=?",
                          (iso(now()), b["id"]))
+                    notify(b["user_id"], "server_crashed",
+                           "Server crashed",
+                           f"Server '{b['name']}' could not "
+                           "start: its startup file is "
+                           "missing.",
+                           data={"screen": "bot",
+                                 "bot_id": b["id"]})
                     continue
                 if state == "missing" or (not is_website(b)
                         and bot_web_fields(b)[

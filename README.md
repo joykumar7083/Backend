@@ -470,3 +470,86 @@ bot code:
    enabled: they keep login/existing servers/renew, and
    only buying/creating waits until they verify (or an
    admin verifies them).
+
+## Notifications + FCM push
+
+One `notify()` helper writes an in-app notification row,
+publishes a WebSocket `notification` event, sends the email
+(where that event already had one, respecting the user's
+email toggle) and sends an FCM push to the user's registered
+devices. A failure in any channel never breaks the action
+that triggered it.
+
+- **Tables** (auto-created on startup): `notifications`
+  (`id, user_id, type, title, body, data_json, read_at,
+  created_at`) and `device_tokens` (`id, user_id, token
+  UNIQUE, platform, created_at, updated_at`).
+- **API** (all owner-only; another user's notification is
+  a 404): `GET /api/notifications?limit=50&offset=0` ->
+  `{notifications: [{id, type, title, body, data, read,
+  created_at}], unread_count}`;
+  `GET /api/notifications/unread-count`;
+  `POST /api/notifications/{id}/read`;
+  `POST /api/notifications/read-all`;
+  `DELETE /api/notifications/{id}`;
+  `DELETE /api/notifications` (clear all);
+  `POST /api/devices/register {token, platform}` ->
+  `{ok, push_configured}` (re-registering a token moves it
+  to the new user, so a shared device stops getting the old
+  account's pushes); `POST /api/devices/unregister {token}`.
+- **Target data**: `{screen: bot|wallet|ticket|home|plans,
+  bot_id?, ticket_id?}`. The WebSocket event type is
+  `notification` with the notification object plus
+  `unread_count`. Push payload data is string-only:
+  `type, notification_id, screen, bot_id/ticket_id`, Android
+  high priority, channel `yutahost_default` (the app creates
+  that channel).
+- **Events**: payment success/failure (failed/expired/
+  cancelled deduped per order), wallet credit (admin balance
+  add, referral commission), server/website created, server
+  crashed (maintenance + missing startup file, the latter
+  deduped 15 min per bot), expiry reminder, expired/
+  suspended/deleted, admin suspend, renew success (wallet,
+  gateway and auto-renew) and auto-renew failure,
+  announcement published (fan-out to all users, no email),
+  support ticket reply, email verified. Existing WebSocket
+  events (`order_paid`, `bot_status`, ...) are unchanged.
+- **Push** (`app/push.py`): FCM HTTP v1 with a service
+  account. The RS256 JWT is signed with PyJWT +
+  `cryptography` (new requirement) and exchanged for an
+  OAuth2 access token, cached until expiry. Tokens FCM
+  reports `UNREGISTERED`/invalid are deleted. If
+  `FCM_SERVICE_ACCOUNT_FILE` is unset/missing/invalid, push
+  is disabled (logged once), in-app notifications and email
+  still work, and registration reports
+  `push_configured=false` honestly.
+
+### Firebase setup + deploy steps for push
+
+1. Firebase Console: open (or create) the project the app
+   uses, add the Android app with its real package name if
+   it is not there yet, and put the app's `google-services`
+   config in the **app** (that file is not a secret). Enable
+   Cloud Messaging for the project.
+2. Project settings -> Service accounts -> **Generate new
+   private key**. This downloads the service-account JSON.
+   It is a full credential: never commit it, never put it
+   in the app, never send it in chat.
+3. Upload that JSON to the VPS only, e.g.
+   `/opt/bot-hosting/firebase-service-account.json`, owned
+   by the service user, `chmod 600`.
+4. On the VPS, add to the server `.env` (also `chmod 600`):
+   `FCM_SERVICE_ACCOUNT_FILE=/opt/bot-hosting/firebase-service-account.json`
+5. Deploy the backend: pull, `pip install -r
+   requirements.txt` in the service venv (new
+   `cryptography` dependency), restart the service, check
+   `curl http://127.0.0.1:8787/health`. The two tables
+   migrate automatically on startup.
+6. Smoke test: log in on the app (it registers its device
+   token; `push_configured` must be `true`), then trigger
+   an event (admin balance add, or publish an announcement)
+   and confirm the push arrives with the app closed, the
+   in-app list shows it, and tapping it opens the right
+   screen. If `push_configured` is `false`, check the path
+   in `.env`, the file permissions, and the service log
+   (the reason is logged once, without the key).
