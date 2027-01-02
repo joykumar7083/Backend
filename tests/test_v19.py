@@ -158,16 +158,26 @@ def test_register_sends_code_premium_html_and_verify(env):
     code = code_from(mailer)
     assert code in mail["text"]
     html = mail["html"]
-    assert html and "#EEF2F9" in html  # light background
-    assert "border-radius:24px" in html  # white rounded card
-    assert "#0A2A8F" in html and "#0EA5E9" in html  # navy/cyan
+    assert html and "#E9EEF6" in html  # light background
+    assert "max-width:660px" in html  # wide v8 card
+    assert "border-radius:20px" in html  # white rounded card
+    # navy hero gradient + badge + heading
+    assert "linear-gradient(120deg,#061A4D" in html
+    assert "#0B3DCC" in html and ">VERIFY<" in html
+    assert "Verify your email" in html
     assert "https://yutahost.duckdns.org/static/logo.png" in html
-    assert 'alt="YutaHost"' in html and 'width="180"' in html
+    assert 'alt="YutaHost"' in html and 'width="44"' in html
+    assert "Hi <b" in html and ">A</b>" in html  # Hi <name>
     assert "2px dashed" in html  # dashed code box
-    assert "Valid for 15 minutes only" in html  # validity pill
-    assert code in html and "letter-spacing:12px" in html
+    assert "Expires in 15 minutes" in html  # code expiry line
+    assert code in html and "letter-spacing:11px" in html
+    assert (f"https://yutahost.duckdns.org/copy-code?code={code}"
+            in html)  # Copy code button
+    assert "Copy code" in html
+    assert "#0B1F4B" in html  # dark navy footer
+    assert "display:flex" not in html and "display:grid" not in html
     assert "support@yutacloud.site" in html
-    assert "If you did not request this" in html
+    assert "Ignore this email." in html  # apostrophe is escaped
     assert "YutaHost" in html
     assert "{code}" not in html and "{subject}" not in html
     assert "http://" not in html.replace(
@@ -504,8 +514,8 @@ def test_notifications_sent_and_toggle_off_skips(env):
     subjects = [m["subject"] for m in new]
     assert any("is ready" in s for s in subjects)
     assert any("payment confirmed" in s for s in subjects)
-    for m in new:  # every email is premium HTML too
-        assert m["html"] and "#0A2A8F" in m["html"]
+    for m in new:  # every email is v8 HTML too (navy hero)
+        assert m["html"] and "#0B3DCC" in m["html"]
         assert "/static/logo.png" in m["html"]
         assert "support@yutacloud.site" in m["html"]
     # Toggle off: next purchase sends nothing, logs skipped.
@@ -590,7 +600,9 @@ def test_crash_email_via_maintenance(env):
     app.state.run_maintenance()
     new = mailer.sent[before:]
     assert any("crashed" in m["subject"] for m in new)
-    assert all(m["html"] and "#0A2A8F" in m["html"]
+    # v8 crashed hero is purple, not navy.
+    assert all(m["html"] and "#7C3AED" in m["html"]
+               and ">CRASHED<" in m["html"]
                and "/static/logo.png" in m["html"] for m in new)
 
 
@@ -653,7 +665,8 @@ def test_smtp_mailer_multipart_and_tls_modes(monkeypatch):
              .decode() for p in msg.iter_parts()}
     assert "123456" in parts["text/plain"]
     assert "YutaHost" in parts["text/plain"]
-    assert "#0A2A8F" in parts["text/html"]
+    assert "#0B3DCC" in parts["text/html"]  # v8 navy hero
+    assert "copy-code?code=123456" in parts["text/html"]
     assert "/static/logo.png" in parts["text/html"]
     assert "123456" in parts["text/html"]
     assert "support@yutacloud.site" in parts["text/html"]

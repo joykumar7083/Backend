@@ -389,13 +389,24 @@ bot code:
   SSL (`SMTP_SSL`); port 587 uses STARTTLS. The password lives
   **only in the server `.env`** - never in code/repo/app/chat,
   never logged. Every email is `multipart/alternative`:
-  clean plain text + clean premium HTML (light background,
-  white rounded card, YutaHost logo centered at the top served
-  from `/static/logo.png`, bold navy `#0A2A8F` heading, cyan
-  dashed code box with a validity pill, details table for
-  payment/server/expiry, support footer). Inbox-safe: table
-  layout, inline CSS only, no external images/fonts/JS,
-  Gmail-app safe, all user values HTML-escaped.
+  clean plain text + v8 premium HTML (wide 660px card,
+  coloured hero - navy verify/invoice/server/renew, amber
+  reminder, red expired, purple crashed, green wallet - with
+  small logo from `/static/logo.png` + brand + badge +
+  heading/sub, `Hi <name>` body, dashed centred code box
+  with expiry, small centred buttons, icon detail rows,
+  dark navy footer `support@yutacloud.site`). Only real
+  order/server data is shown (invoice no = order id, server,
+  plan, payment method, amount, expiry; delete-after =
+  expiry + grace days); unavailable fields are omitted,
+  never faked. Inbox-safe: table layout, inline CSS only,
+  no flex/grid, no external fonts/JS, Gmail-app safe, all
+  user values HTML-escaped. Email buttons link to
+  `GET /copy-code?code=XXXXXX` (6-digit only, else 400,
+  `no-store`, clipboard copy + fallback) and
+  `GET /open/{home|wallet|notifications|server/<numeric>}`
+  (tries `yutahost://<target>`, fallback message/link after
+  a timeout; other targets 404).
 - **Verification**: register sends a 6-digit code (stored as
   a salted SHA-256 hash in `email_codes`, 15-minute expiry,
   max 5 attempts then invalidated, 60s resend cooldown).
@@ -415,9 +426,10 @@ bot code:
   `email_configured=false` says so honestly. Existing users
   start unverified; they verify via the code flow or an
   admin (`POST /api/admin/users/{id}/verify-email`).
-  Notification emails (payment success, server created,
-  renew success, expiry reminders 3d/1d, crash, expiry
-  suspend) respect the per-user toggle; verification codes
+  Notification emails (payment success/invoice, server
+  created, renew success, expiry reminders 3d/1d, crash,
+  expiry suspend, wallet credit) respect the per-user
+  toggle; verification codes
   are never blocked by it. Every attempt is logged in
   `email_log` (sent/failed/disabled/skipped).
 - **Categories/eggs**: `bot`/`python_bot` (main.py),

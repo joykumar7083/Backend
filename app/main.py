@@ -14,7 +14,8 @@ from datetime import datetime, timedelta, timezone
 import jwt
 from fastapi import (Depends, FastAPI, File, Form, Header, HTTPException,
                      Request, UploadFile, WebSocket, WebSocketDisconnect)
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi.responses import (FileResponse, HTMLResponse,
+                               JSONResponse, Response)
 from pydantic import BaseModel
 
 from .config import PLANS, Config
@@ -23,7 +24,8 @@ from .docker_mgr import DockerError, make_docker
 from .realtime import EventBus
 from . import supportkori, webhosting
 from .logo_data import LOGO_PNG
-from .mailer import SmtpMailer, build_email_html
+from .mailer import (SmtpMailer, build_email_html, copy_code_url,
+                     open_app_url)
 from .push import FcmPush
 
 
@@ -641,7 +643,35 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             return telegram_send(u["telegram_chat_id"], text)
         return False
 
-    # ---- email (SMTP, v1.9) ----
+    # ---- email (SMTP, v1.9; v8 templates) ----
+    def _plan_label(plan):
+        """'Pro · 512 MB' from a PLANS dict/id, else the raw
+        name/id or None (omitted from the email, never fake)."""
+        if isinstance(plan, str):
+            plan = PLANS.get(plan) or {"name": plan}
+        if not plan or not plan.get("name"):
+            return None
+        if plan.get("ram_mb"):
+            return f"{plan['name']} · {plan['ram_mb']} MB"
+        return plan["name"]
+
+    def _category_label(category, egg=None):
+        labels = {"bot": "Bot Hosting",
+                  "flask_api": "Flask API Hosting",
+                  "website": "Website Hosting"}
+        label = labels.get(category or "")
+        if label:
+            return label
+        return category or egg or None
+
+    def _server_action(bot_id, label="Open YutaHost app"):
+        """Email button -> /open/server/<id> only for a numeric
+        id (the /open allow-list); our bot ids are not numeric,
+        so those honestly fall back to /open/home."""
+        target = (f"server/{bot_id}"
+                  if str(bot_id or "").isdigit() else "home")
+        return (label, open_app_url(target))
+
     def _mail_send(to, subject, text, html=None):
         """Call mailer.send with html when it accepts it (real
         SmtpMailer and test fakes do); older 3-arg fakes still
@@ -669,12 +699,15 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         except Exception:
             pass
 
-    def email_notify(user_id, kind, subject, body, details=None):
-        """Notification email (payment/server/renew/expiry/crash).
-        Respects the user's email_notifications toggle. Logs
-        sent/failed/disabled/skipped, never raises. Verification
-        codes do NOT go through here (toggle must not block
-        them)."""
+    def email_notify(user_id, kind, subject, body, details=None,
+                     action=None):
+        """Notification email (payment/server/renew/expiry/crash/
+        wallet). Respects the user's email_notifications
+        toggle. Logs sent/failed/disabled/skipped, never
+        raises. Verification codes do NOT go through here
+        (toggle must not block them). ``action`` is an optional
+        (label, url) primary email button; the v8 template
+        supplies a per-kind /open/... default otherwise."""
         try:
             u = db.one("SELECT * FROM users WHERE id=?", (user_id,))
             if not u:
@@ -688,10 +721,22 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             if not toggle or not to:
                 _log_email(user_id, kind, to, subject, "skipped")
                 return False
+            # Plain text keeps the greeting + every detail row;
+            # HTML renders Hi <name> + intro + icon rows.
+            plain = (body or "").strip()
+            if u["name"] and not plain.startswith("Hi "):
+                plain = f"Hi {u['name']},\n\n{plain}"
+            shown = [(label, value) for label, value
+                     in (details or [])
+                     if value is not None
+                     and str(value).strip() not in ("", "-")]
+            if shown:
+                plain += "\n\n" + "\n".join(
+                    f"{label}: {value}" for label, value in shown)
             html = build_email_html(
                 subject, body, kind=kind, details=details,
-                support_email=getattr(cfg, "smtp_from", None))
-            sent = _mail_send(to, subject, body, html=html)
+                user_name=u["name"], primary_action=action)
+            sent = _mail_send(to, subject, plain, html=html)
             _log_email(user_id, kind, to, subject,
                        "sent" if sent else "failed")
             return sent
@@ -719,7 +764,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
 
     def notify(user_id, type, title, body, data=None,
                email_kind=None, email_details=None,
-               email_subject=None, email_body=None):
+               email_subject=None, email_body=None,
+               email_action=None):
         """One notification, every channel: DB row (in-app
         list), WebSocket "notification" event, optional email
         via email_notify (its toggle/disabled rules apply),
@@ -755,7 +801,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                              email_subject or title,
                              email_body if email_body is not None
                              else body,
-                             details=email_details)
+                             details=email_details,
+                             action=email_action)
             except Exception:
                 pass
         if notif is not None:
@@ -860,11 +907,13 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         body = (f"Hi {u['name']},\n\n"
                 f"Your YutaHost verification code is {code}.\n\n"
                 "Enter this code in the app to verify your email. "
-                "It expires in 15 minutes.\n\n"
-                "If you did not request this, ignore this email.")
+                "It expires in 15 minutes.\n"
+                f"Copy code: {copy_code_url(code)}\n\n"
+                "If you did not request this, ignore this email. "
+                "Never share your verification code with anyone.")
         html = build_email_html(
             subject, body, kind="verify", code=code,
-            support_email=getattr(cfg, "smtp_from", None))
+            user_name=u["name"])
         sent = _mail_send(u["email"], subject, body, html=html)
         _log_email(u["id"], "verify", u["email"], subject,
                    "sent" if sent else "failed")
@@ -1127,9 +1176,10 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                     {"bot_id": bot_id, "status": "stopped",
                      "action": "created"})
         fields = bot_web_fields(b)
-        details = [("Server", name), ("Plan", plan["name"]),
-                   ("Category", category), ("Egg", egg),
-                   ("Expires", expires or "-")]
+        details = [("Server", name),
+                   ("Category", _category_label(category, egg)),
+                   ("Plan", _plan_label(plan)),
+                   ("Expires", expires)]
         if fields["web_url"]:
             details.append(("API URL", fields["web_url"]))
         notify(
@@ -1141,12 +1191,12 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             email_subject=f"Your YutaHost server '{name}' is ready",
             email_body=(
                 f"Hi {u['name']},\n\n"
-                f"Your server '{name}' ({category} / {egg}) on the "
-                f"{plan['name']} plan has been created and expires "
-                f"on {expires} UTC.\n\n"
+                f"Your new server '{name}' has been created "
+                f"successfully on the {plan['name']} plan.\n\n"
                 "Open the app to upload your code, edit files and "
                 "start your server."),
-            email_details=details)
+            email_details=details,
+            email_action=_server_action(bot_id))
         return b
 
     def apply_plan_for_server(user, plan):
@@ -1197,7 +1247,18 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                    "Referral commission",
                    f"BDT {amount} referral commission added to "
                    f"your wallet. Balance: BDT {bal}.",
-                   data={"screen": "wallet"})
+                   data={"screen": "wallet"},
+                   email_kind="wallet_credit",
+                   email_subject="YutaHost wallet credited",
+                   email_body=(
+                       "Referral commission has been added to "
+                       "your wallet successfully."),
+                   email_details=[
+                       ("Amount added", f"BDT {amount}"),
+                       ("New balance", f"BDT {bal}"),
+                       ("Source", "Referral commission")],
+                   email_action=("Open YutaHost app",
+                                 open_app_url("wallet")))
 
     def fulfill_order(o):
         """Apply a PAID order exactly once (caller claimed it)."""
@@ -1265,9 +1326,11 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                             "has been refunded to your wallet "
                             "balance. You can buy the server again "
                             "with wallet balance from the app."),
-                        email_details=[("Order", o["id"]),
+                        email_details=[("Invoice no", o["id"]),
                                        ("Refunded to wallet",
-                                        f"BDT {refund}")])
+                                        f"BDT {refund}")],
+                        email_action=("Open YutaHost app",
+                                      open_app_url("wallet")))
                 db.x("UPDATE orders SET meta_json=? WHERE id=?",
                      (json.dumps(meta), o["id"]))
         elif o["purpose"] == "wallet_topup":
@@ -1334,8 +1397,13 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         if not create_failed:
             # Payment success email for every purpose; a renew
             # order's email doubles as the renew-success email
-            # (wallet renew reaches here via wallet_paid_order).
+            # (wallet renew reaches here via wallet_paid_order)
+            # and a wallet top-up's as the wallet-credit email.
+            # Only real order data is shown: invoice no = order
+            # id, server/plan/method/expiry omitted when the
+            # order does not carry them.
             is_renew = o["purpose"] == "renew"
+            is_topup = o["purpose"] == "wallet_topup"
             if is_renew:
                 n_title = "Plan renewed"
                 n_body = (f"Your {fresh['plan_name']} plan has "
@@ -1346,37 +1414,79 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 n_title = "Payment confirmed"
                 n_body = (f"BDT {o['amount_bdt']} payment "
                           f"confirmed ({o['purpose']}).")
-                n_data = {"screen": "wallet"
-                          if o["purpose"] == "wallet_topup"
+                n_data = {"screen": "wallet" if is_topup
                           else "plans"}
             bot_ref = meta.get("created_bot_id") or meta.get("bot_id")
             if bot_ref:
                 n_data = {"screen": "bot", "bot_id": bot_ref}
+            server_name = None
+            if bot_ref:
+                row = db.one("SELECT name FROM bots WHERE id=?",
+                             (bot_ref,))
+                server_name = row["name"] if row else None
+            method = meta.get("payment_method")
+            if not o["amount_bdt"] and o["discount_bdt"]:
+                method = "Coupon"  # fully discounted, no gateway
+            elif not method and o["payment_url"]:
+                method = "Online payment"
+            plan_label = None
+            if not is_topup:
+                plan_label = (_plan_label(o["plan_id"])
+                              if o["plan_id"] in PLANS
+                              else fresh["plan_name"])
+            details = [("Invoice no", o["id"])]
+            if server_name:
+                details.append(("Server", server_name))
+            if plan_label:
+                details.append(("Plan", plan_label))
+            if method:
+                details.append(("Payment method", method))
+            details.append(
+                ("Amount added" if is_topup else "Amount",
+                 f"BDT {o['amount_bdt']}"))
+            if o["discount_bdt"]:
+                details.append(("Discount",
+                                f"BDT {o['discount_bdt']}"))
+            if is_topup:
+                details.append(
+                    ("New balance",
+                     f"BDT {fresh['balance_bdt']}"))
+            elif fresh["plan_expires_at"]:
+                details.append(
+                    ("New expiry" if is_renew else "Expires",
+                     fresh["plan_expires_at"]))
+            if is_renew:
+                e_kind, e_subject = ("renew_success",
+                                     "YutaHost plan renewed")
+                e_body = (f"Hi {fresh['name']},\n\n"
+                          f"Your {fresh['plan_name']} plan has "
+                          "been renewed successfully.\n\n"
+                          "Thank you for using YutaHost.")
+                e_action = _server_action(bot_ref)
+            elif is_topup:
+                e_kind, e_subject = ("wallet_credit",
+                                     "YutaHost wallet credited")
+                e_body = (f"Hi {fresh['name']},\n\n"
+                          "Money has been added to your wallet "
+                          "successfully.\n\n"
+                          "Thank you for using YutaHost.")
+                e_action = ("Open YutaHost app",
+                            open_app_url("wallet"))
+            else:
+                e_kind, e_subject = ("payment_success",
+                                     "YutaHost payment confirmed")
+                e_body = (f"Hi {fresh['name']},\n\n"
+                          "Thanks for your payment. Your order "
+                          "details are below.\n\n"
+                          "Thank you for using YutaHost.")
+                e_action = _server_action(bot_ref)
             notify(
                 o["user_id"],
                 "renew_success" if is_renew else "payment_success",
                 n_title, n_body, data=n_data,
-                email_kind=("renew_success" if is_renew
-                            else "payment_success"),
-                email_subject=("YutaHost plan renewed" if is_renew
-                               else "YutaHost payment confirmed"),
-                email_body=(
-                    f"Hi {fresh['name']},\n\n"
-                    + (f"Your {fresh['plan_name']} plan has been "
-                       f"renewed. New expiry: "
-                       f"{fresh['plan_expires_at']} UTC.\n\n"
-                       if is_renew else
-                       "Your payment has been confirmed.\n\n")
-                    + "Thank you for using YutaHost."),
-                email_details=[
-                    ("Amount", f"BDT {o['amount_bdt']}"),
-                    ("Purpose", o["purpose"]),
-                    ("Order", o["id"]),
-                    ("Plan", fresh["plan_name"]),
-                    ("Plan expires",
-                     fresh["plan_expires_at"] or "-"),
-                    ("Wallet balance",
-                     f"BDT {fresh['balance_bdt']}")])
+                email_kind=e_kind, email_subject=e_subject,
+                email_body=e_body, email_details=details,
+                email_action=e_action)
 
     def upgrade_charge(u, target):
         """Prorated upgrade charge in whole BDT (ceil)."""
@@ -1636,6 +1746,127 @@ def create_app(cfg=None, docker=None, sk_transport=None,
             headers={"Cache-Control":
                      "public, max-age=604800, immutable"})
 
+    # ---- email link pages (copy code / open app) ----
+    _PAGE_CSS = (
+        "body{margin:0;font-family:-apple-system,BlinkMacSystemFont,"
+        "'Segoe UI',Roboto,Helvetica,Arial,sans-serif;"
+        "background:#E9EEF6;color:#0F172A;}"
+        ".card{max-width:420px;margin:48px auto;background:#fff;"
+        "border:1px solid #DCE5F2;border-radius:20px;"
+        "padding:28px 24px;text-align:center;}"
+        "h1{font-size:22px;color:#0B1F4B;margin:0 0 8px;}"
+        "p{font-size:14px;line-height:1.6;color:#64748B;}"
+        ".code{font-size:40px;font-weight:800;letter-spacing:11px;"
+        "padding-left:11px;color:#0B1F4B;background:#F7FBFF;"
+        "border:2px dashed #38BDF8;border-radius:16px;"
+        "padding-top:18px;padding-bottom:18px;margin:18px 0;}"
+        "button,a.btn{display:inline-block;background:#0B3DCC;"
+        "color:#fff;border:0;border-radius:12px;padding:11px 22px;"
+        "font-size:15px;font-weight:700;cursor:pointer;"
+        "text-decoration:none;}"
+        ".ok{color:#047857;font-weight:700;min-height:20px;}")
+    _NO_STORE = {"Cache-Control": "no-store",
+                 "Referrer-Policy": "no-referrer",
+                 "X-Content-Type-Options": "nosniff"}
+
+    @app.get("/copy-code")
+    def copy_code_page(code: str = ""):
+        """Email 'Copy code' button target. Only a 6-digit
+        code is accepted (400 otherwise); the page shows the
+        code and copies it (clipboard API + textarea
+        fallback). Never cached - it carries a live code."""
+        if not re.fullmatch(r"\d{6}", code or ""):
+            return HTMLResponse(
+                "<!doctype html><html lang=\"en\"><head>"
+                "<meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,"
+                "initial-scale=1\"><title>YutaHost</title>"
+                f"<style>{_PAGE_CSS}</style></head><body>"
+                "<div class=\"card\"><h1>Invalid code link</h1>"
+                "<p>This copy link is not valid. Open the "
+                "verification email and use the code shown "
+                "there.</p></div></body></html>",
+                status_code=400, headers=_NO_STORE)
+        return HTMLResponse(
+            "<!doctype html><html lang=\"en\"><head>"
+            "<meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,"
+            "initial-scale=1\">"
+            "<title>Your YutaHost verification code</title>"
+            f"<style>{_PAGE_CSS}</style></head><body>"
+            "<div class=\"card\"><h1>Verification code</h1>"
+            "<p>Copy this code and enter it in the YutaHost "
+            "app. It expires in 15 minutes.</p>"
+            f"<div class=\"code\" id=\"code\">{code}</div>"
+            "<button id=\"copy\" type=\"button\">Copy code</button>"
+            "<p class=\"ok\" id=\"status\"></p></div>"
+            "<script>"
+            f"var code={json.dumps(code)};"
+            "function done(){document.getElementById('status')"
+            ".textContent='Copied! Now paste it in the app.';}"
+            "function fallback(){var t=document.createElement"
+            "('textarea');t.value=code;t.style.position='fixed';"
+            "t.style.opacity='0';document.body.appendChild(t);"
+            "t.focus();t.select();try{"
+            "if(document.execCommand('copy')){done();}"
+            "}catch(e){}document.body.removeChild(t);}"
+            "function copyCode(){"
+            "if(navigator.clipboard&&navigator.clipboard.writeText){"
+            "navigator.clipboard.writeText(code).then(done,fallback);"
+            "}else{fallback();}}"
+            "document.getElementById('copy')"
+            ".addEventListener('click',copyCode);"
+            "copyCode();"
+            "</script></body></html>",
+            headers=_NO_STORE)
+
+    @app.get("/open/{target:path}")
+    def open_app_page(target: str):
+        """Email 'Open app' button target: try the
+        yutahost:// deep link, then show a fallback message +
+        link after a short timeout (app not installed /
+        desktop). Allow-list only: home, wallet,
+        notifications, server/<numeric id>; anything else
+        is a 404 and never reaches the deep link."""
+        if target not in ("home", "wallet", "notifications") \
+                and not re.fullmatch(r"server/\d+", target or ""):
+            return HTMLResponse(
+                "<!doctype html><html lang=\"en\"><head>"
+                "<meta charset=\"utf-8\">"
+                "<meta name=\"viewport\" content=\"width=device-width,"
+                "initial-scale=1\"><title>YutaHost</title>"
+                f"<style>{_PAGE_CSS}</style></head><body>"
+                "<div class=\"card\"><h1>Page not found</h1>"
+                "<p>This link is not valid.</p></div>"
+                "</body></html>",
+                status_code=404, headers=_NO_STORE)
+        deep = f"yutahost://{target}"
+        return HTMLResponse(
+            "<!doctype html><html lang=\"en\"><head>"
+            "<meta charset=\"utf-8\">"
+            "<meta name=\"viewport\" content=\"width=device-width,"
+            "initial-scale=1\"><title>Open YutaHost</title>"
+            f"<style>{_PAGE_CSS}</style></head><body>"
+            "<div class=\"card\"><h1>Opening YutaHost app…</h1>"
+            "<p>If the app does not open, tap the button "
+            "below.</p>"
+            f"<p><a class=\"btn\" href=\"{deep}\">"
+            "Open YutaHost app</a></p>"
+            "<div id=\"fallback\" style=\"display:none;\">"
+            "<p>Still here? The YutaHost app may not be "
+            "installed on this device, or this browser blocked "
+            "the app link. Open the YutaHost app manually, or "
+            "contact <a href=\"mailto:support@yutacloud.site\">"
+            "support@yutacloud.site</a> for help.</p></div>"
+            "</div>"
+            "<script>"
+            f"window.location.href={json.dumps(deep)};"
+            "setTimeout(function(){"
+            "document.getElementById('fallback')"
+            ".style.display='block';},1500);"
+            "</script></body></html>",
+            headers=_NO_STORE)
+
     # ---- orders / payment ----
     @app.post("/api/orders")
     def create_order(body: OrderIn, u=Depends(current_user)):
@@ -1682,7 +1913,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
              "coupon_code,discount_bdt,meta_json) VALUES(?,?,?,?,?,?,?,?)",
              (order_id, u["id"], purpose, plan_id, amount,
               coupon["code"] if coupon else None, discount,
-              json.dumps({"bot_id": body.bot_id})))
+              json.dumps({"bot_id": body.bot_id,
+                          "payment_method": "Online payment"})))
         if amount <= 0:
             # Fully discounted: no gateway round-trip, fulfill now.
             db.x("UPDATE orders SET status='paid', paid_at=? WHERE id=? "
@@ -1890,14 +2122,16 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                email_kind="server_created",
                email_subject=(f"Your YutaHost server "
                               f"'{b['name']}' is ready"),
-               email_body=(f"Hi {u['name']},\n\nYour server "
-                           f"'{b['name']}' ({category} / {egg}) has "
-                           f"been created and expires on "
-                           f"{expires} UTC."),
+               email_body=(f"Hi {u['name']},\n\nYour new server "
+                           f"'{b['name']}' has been created "
+                           f"successfully on the {plan['name']} "
+                           "plan."),
                email_details=[("Server", b["name"]),
-                              ("Plan", plan["name"]),
-                              ("Category", category), ("Egg", egg),
-                              ("Expires", expires or "-")])
+                              ("Category",
+                               _category_label(category, egg)),
+                              ("Plan", _plan_label(plan)),
+                              ("Expires", expires)],
+               email_action=_server_action(bot_id))
         return {"bot": bot_json(b)}
 
     @app.post("/api/bots/create-empty")
@@ -1971,7 +2205,9 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                   coupon["code"] if coupon else None, discount,
                   json.dumps({"bot_id": b["id"],
                               "created_bot_id": b["id"],
-                              "category": category, "egg": egg})))
+                              "category": category, "egg": egg,
+                              "payment_method":
+                                  "Wallet balance"})))
             # Coupon use + referral + payment email; creation is
             # skipped inside via meta.created_bot_id.
             fulfill_order(db.one("SELECT * FROM orders WHERE id=?",
@@ -1993,7 +2229,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
               json.dumps({"pending_server": {
                   "plan_id": body.plan_id, "category": category,
                   "egg": egg, "name": name},
-                  "category": category, "egg": egg})))
+                  "category": category, "egg": egg,
+                  "payment_method": "Online payment"})))
         if amount <= 0:
             db.x("UPDATE orders SET status='paid', paid_at=? "
                  "WHERE id=? AND status='pending'",
@@ -2123,7 +2360,19 @@ def create_app(cfg=None, docker=None, sk_transport=None,
         notify(u["id"], "server_created", "Website created",
                f"Your website '{name}' is ready. Upload your "
                "PHP/Laravel zip in Files to publish it.",
-               data={"screen": "bot", "bot_id": site_id})
+               data={"screen": "bot", "bot_id": site_id},
+               email_kind="server_created",
+               email_subject=(f"Your YutaHost website '{name}' "
+                              "is ready"),
+               email_body=(f"Hi {u['name']},\n\nYour new website "
+                           f"'{name}' has been created "
+                           "successfully. Upload your PHP/Laravel "
+                           "zip in Files to publish it."),
+               email_details=[("Server", name),
+                              ("Category", "Website Hosting"),
+                              ("Plan", _plan_label(plan)),
+                              ("Expires", u["plan_expires_at"])],
+               email_action=_server_action(site_id))
         return {"website": bot_json(b), "proxy_message": proxy_msg}
 
     @app.post("/api/websites/{site_id}/start")
@@ -2382,7 +2631,22 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                            "missing. Upload it in Files or "
                            "change the startup file.",
                            data={"screen": "bot",
-                                 "bot_id": bot_id})
+                                 "bot_id": bot_id},
+                           email_kind="bot_crashed",
+                           email_subject=(
+                               f"Server '{b['name']}' crashed"),
+                           email_body=(
+                               f"Your server '{b['name']}' could "
+                               "not start: its startup file is "
+                               "missing. Upload it in Files or "
+                               "change the startup file, then "
+                               "start it again."),
+                           email_details=[
+                               ("Server", b["name"]),
+                               ("Crashed at", iso(now())),
+                               ("Status", "crashed")],
+                           email_action=_server_action(
+                               bot_id, "View logs in app"))
                 if is_website(b):
                     raise HTTPException(
                         400, "No index.php found. Upload your "
@@ -2829,7 +3093,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
              "VALUES(?,?,?,?,?,'paid',?,?,?,?)",
              (order_id, u["id"], purpose, plan_id, amount, iso(now()),
               coupon["code"] if coupon else None, discount,
-              json.dumps(meta or {})))
+              json.dumps({**(meta or {}),
+                          "payment_method": "Wallet balance"})))
         try:
             fulfill_order(db.one("SELECT * FROM orders WHERE id=?",
                                  (order_id,)))
@@ -3967,7 +4232,18 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                    "Balance added",
                    f"BDT {body.amount_bdt} added to your "
                    f"wallet. Balance: BDT {bal}.",
-                   data={"screen": "wallet"})
+                   data={"screen": "wallet"},
+                   email_kind="wallet_credit",
+                   email_subject="YutaHost wallet credited",
+                   email_body=(
+                       "Money has been added to your wallet "
+                       "successfully."),
+                   email_details=[
+                       ("Amount added",
+                        f"BDT {body.amount_bdt}"),
+                       ("New balance", f"BDT {bal}")],
+                   email_action=("Open YutaHost app",
+                                 open_app_url("wallet")))
         return {"ok": True, "email": user["email"], "balance_bdt": bal}
 
     @app.get("/api/admin/stats", dependencies=[Depends(admin)])
@@ -4371,12 +4647,17 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 email_subject="YutaHost plan renewed",
                 email_body=(
                     f"Hi {u['name']},\n\nYour {plan['name']} plan "
-                    f"has been auto-renewed from your wallet "
-                    f"balance. New expiry: {expires} UTC."),
-                email_details=[("Plan", plan["name"]),
+                    "has been auto-renewed from your wallet "
+                    "balance successfully."),
+                email_details=[("Invoice no", order_id),
+                               ("Plan", _plan_label(plan)),
+                               ("Payment method",
+                                "Wallet balance"),
                                ("Amount",
                                 f"BDT {plan['price_bdt']}"),
-                               ("New expiry", expires)])
+                               ("New expiry", expires)],
+                email_action=("Open YutaHost app",
+                              open_app_url("home")))
         # expiry reminders (3 days / 1 day before plan expiry)
         for u in db.q("SELECT * FROM users WHERE plan_expires_at IS NOT NULL"):
             exp = parse_dt(u["plan_expires_at"])
@@ -4398,6 +4679,9 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                             u["id"], f"Your {u['plan_name']} plan expires "
                             f"on {u['plan_expires_at']} UTC. Renew to "
                             "keep bots running.")
+                        renew_plan = PLANS.get(
+                            u["pending_plan_id"] or u["plan_id"]
+                            or "")
                         notify(
                             u["id"], "expiry_reminder",
                             f"Plan expires in {threshold} day"
@@ -4417,14 +4701,23 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                                    else "")),
                             email_body=(
                                 f"Hi {u['name']},\n\nYour "
-                                f"{u['plan_name']} plan expires on "
-                                f"{u['plan_expires_at']} UTC. Renew "
-                                "from the app to keep your servers "
-                                "running."),
+                                f"{u['plan_name']} plan will expire "
+                                f"in {threshold} day"
+                                + ("s" if threshold != 1 else "")
+                                + ". Renew from the app to keep "
+                                "your servers running."),
                             email_details=[
-                                ("Plan", u["plan_name"]),
-                                ("Expires",
-                                 u["plan_expires_at"])])
+                                ("Plan", _plan_label(
+                                    u["plan_id"]
+                                    if u["plan_id"] in PLANS
+                                    else u["plan_name"])),
+                                ("Expiry date",
+                                 u["plan_expires_at"]),
+                                ("Renew price",
+                                 (f"BDT {renew_plan['price_bdt']}"
+                                  if renew_plan else None))],
+                            email_action=("Renew now",
+                                          open_app_url("home")))
         # scheduled daily restarts (UTC)
         hhmm = t.strftime("%H:%M")
         today = t.strftime("%Y-%m-%d")
@@ -4504,10 +4797,13 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                             "happening."),
                         email_details=[
                             ("Server", b["name"]),
+                            ("Crashed at", iso(t)),
                             ("Exit code", code),
                             ("Auto-restarts",
                              f"{count + 1}/"
-                             f"{cfg.crash_max_restarts}")])
+                             f"{cfg.crash_max_restarts}")],
+                        email_action=_server_action(
+                            b["id"], "View logs in app"))
                     continue
                 except DockerError:
                     pass
@@ -4538,8 +4834,11 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                     "Check the logs in the app, fix the error "
                     "and start it again."),
                 email_details=[("Server", b["name"]),
+                               ("Crashed at", iso(t)),
                                ("Exit code", code),
-                               ("Status", "crashed")])
+                               ("Status", "crashed")],
+                email_action=_server_action(
+                    b["id"], "View logs in app"))
         # expiry: auto-suspend at expires_at (reason 'expired',
         # renew allowed), auto-delete after grace_days without
         # renew. Admin-suspended bots are never auto-deleted.
@@ -4597,19 +4896,24 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                 f"{cfg.grace_days} days (before {delete_at} "
                 "UTC) to restore it.",
                 data={"screen": "bot", "bot_id": b["id"]},
-                email_kind="server_suspended",
+                email_kind="server_expired",
                 email_subject=(
                     f"Server '{b['name']}' suspended - "
                     "plan expired"),
                 email_body=(
-                    f"Your server '{b['name']}' has been "
-                    "suspended because the plan expired. "
-                    f"Renew within {cfg.grace_days} days "
-                    f"(before {delete_at} UTC) from the app "
-                    "to restore it, or it will be deleted."),
-                email_details=[("Server", b["name"]),
-                               ("Expired", b["expires_at"]),
-                               ("Delete at", delete_at)])
+                    f"Your server '{b['name']}' expired and has "
+                    "been suspended. Renew now to restore it "
+                    f"instantly - renew within {cfg.grace_days} "
+                    "days or it will be deleted."),
+                email_details=[
+                    ("Server", b["name"]),
+                    ("Plan", _plan_label(b["plan_id"])
+                     if b["plan_id"] in PLANS else None),
+                    ("Expired on", b["expires_at"]),
+                    # delete-after = expiry + grace (2 days)
+                    ("Delete after", delete_at)],
+                email_action=_server_action(b["id"],
+                                            "Renew now"))
         # usage sampling + prune older than 7 days
         last = getattr(run_maintenance, "_last_sample", None)
         if last is None or (t - last).total_seconds() \
@@ -4647,6 +4951,8 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                     db.x("UPDATE bots SET status='suspended', "
                          "suspend_reason='expired' WHERE id=?",
                          (b["id"],))
+                    delete_at = iso(
+                        exp + timedelta(days=cfg.grace_days))
                     notify(b["user_id"], "server_expired",
                            "Server suspended - plan expired",
                            f"Server '{b['name']}' has been "
@@ -4655,7 +4961,27 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                            f"{cfg.grace_days} days to "
                            "restore it.",
                            data={"screen": "bot",
-                                 "bot_id": b["id"]})
+                                 "bot_id": b["id"]},
+                           email_kind="server_expired",
+                           email_subject=(
+                               f"Server '{b['name']}' suspended "
+                               "- plan expired"),
+                           email_body=(
+                               f"Your server '{b['name']}' "
+                               "expired and has been suspended. "
+                               "Renew now to restore it "
+                               "instantly - renew within "
+                               f"{cfg.grace_days} days or it "
+                               "will be deleted."),
+                           email_details=[
+                               ("Server", b["name"]),
+                               ("Plan", _plan_label(b["plan_id"])
+                                if b["plan_id"] in PLANS
+                                else None),
+                               ("Expired on", b["expires_at"]),
+                               ("Delete after", delete_at)],
+                           email_action=_server_action(
+                               b["id"], "Renew now"))
                     continue
                 if not startup_exists(b):
                     db.x("UPDATE bots SET status='crashed', "
@@ -4667,7 +4993,22 @@ def create_app(cfg=None, docker=None, sk_transport=None,
                            "start: its startup file is "
                            "missing.",
                            data={"screen": "bot",
-                                 "bot_id": b["id"]})
+                                 "bot_id": b["id"]},
+                           email_kind="bot_crashed",
+                           email_subject=(
+                               f"Server '{b['name']}' crashed"),
+                           email_body=(
+                               f"Your server '{b['name']}' could "
+                               "not start: its startup file is "
+                               "missing. Upload it in Files or "
+                               "change the startup file, then "
+                               "start it again."),
+                           email_details=[
+                               ("Server", b["name"]),
+                               ("Crashed at", iso(now())),
+                               ("Status", "crashed")],
+                           email_action=_server_action(
+                               b["id"], "View logs in app"))
                     continue
                 if state == "missing" or (not is_website(b)
                         and bot_web_fields(b)[
